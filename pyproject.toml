@@ -1,0 +1,96 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pydex"
+version = "0.1.0a0"
+description = "Python-native Codex runtime for disciplined development workflows."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+  "click>=8.2.1",
+  "packaging>=25.0",
+  "pydantic>=2.7.0",
+  "pydantic-settings>=2.11.0",
+  "PyYAML>=6.0.2",
+  "typer>=0.19.0",
+]
+
+[project.scripts]
+pydex = "pydex.cli:main"
+
+[dependency-groups]
+dev = [
+  "pip-audit>=2.9.0",
+  "pyright>=1.1.405",
+  "pytest>=8.4.0",
+  "pytest-cov>=7.0.0",
+  "ruff>=0.11.13",
+
+  "mypy>=1.11.0",
+]
+
+[tool.uv]
+package = true
+
+[tool.hatch.build]
+exclude = [
+  "/.codex/",
+  "/.codex-memory/",
+  "/.pydex/",
+  "/dist/",
+  "/htmlcov/",
+  "/.pytest_cache/",
+  "/.mypy_cache/",
+  "/.ruff_cache/",
+  "/.coverage",
+  "/.coverage.*",
+  "/**/__pycache__/",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/AGENTS.md",
+  "/README.md",
+  "/config/",
+  "/docs/",
+  "/pyproject.toml",
+  "/scripts/",
+  "/src/",
+  "/tests/",
+]
+
+[tool.pytest.ini_options]
+addopts = "--cov=src --cov-report=term-missing --cov-fail-under=95"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+
+[tool.mypy]
+python_version = "3.14"
+plugins = ["pydantic.mypy"]
+pretty = true
+warn_unused_configs = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pydex"]

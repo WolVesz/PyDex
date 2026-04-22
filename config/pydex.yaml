@@ -1,0 +1,4 @@
+compatibility_bridge_mode: "off"
+launch_default_command:
+  - status
+logging_profile: dev

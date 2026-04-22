@@ -1,0 +1,2 @@
+{"event": "user_decision_checkpoint", "status": "local_only", "summary": "User decision needed: How aggressive should native hook management be on Windows in the first release?", "timestamp": "2026-04-14T04:04:41.468727Z"}
+{"event": "user_decision_checkpoint", "status": "local_only", "summary": "User decision needed: Should extension-surface proof be part of the first major release or a later expansion?", "timestamp": "2026-04-14T04:04:41.468883Z"}

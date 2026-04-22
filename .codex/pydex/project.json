@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "owner": "pydex",
+  "project_name": "pydex",
+  "project_root": "C:\Users\Sean\Documents\Playground",
+  "runtime_state_root": "C:\Users\Sean\Documents\Playground\.pydex",
+  "compatibility_root": "C:\Users\Sean\Documents\Playground\.codex-memory",
+  "ownership_manifest_path": "C:\Users\Sean\Documents\Playground\.pydex\assets\ownership-manifest.json",
+  "asset_root": "C:\Users\Sean\Documents\Playground\.codex\pydex",
+  "bundle_id": "project-codex-adapters",
+  "bundle_version": "1"
+}

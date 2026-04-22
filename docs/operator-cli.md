@@ -1,0 +1,87 @@
+# PyDex Operator CLI
+
+`work-020-operator-cli` introduces the packaged Typer operator surface that sits on top of canonical `.pydex` runtime state.
+
+## Supported Commands In This Packet
+
+- `pydex doctor`
+- `pydex setup`
+- `pydex status`
+- `pydex resume`
+- `pydex launch`
+- `pydex config show`
+- `pydex plan draft`
+- `pydex plan show`
+- `pydex plan review`
+- `pydex team inspect`
+- `pydex team plan`
+- `pydex team provision`
+- `pydex team status`
+- `pydex team close`
+
+## Operator Defaults
+
+- Project scope is the default.
+- The root `pydex` CLI currently exposes only project scope.
+- `.pydex/` is canonical runtime state.
+- `.codex-memory/` is an explicit compatibility bridge, not a default mirror.
+- `pydex launch` prefers the packaged project-local operator under `.pydex/operator` when it exists, otherwise it falls back to the project-local `.venv` interpreter and then the current interpreter.
+- The project-local asset lifecycle now exists through `python -m pydex.assets ...`, but root CLI integration for `pydex assets ...` is still later work.
+- The planning engine now lives on the root CLI and is allowed to wire `src/pydex/cli/**`
+  even though the underlying planning logic lives under `src/pydex/workflows/plan/**`.
+- Provisioned worktrees use `.pydex/shared-root.txt` so canonical runtime state continues to live
+  under the owner repo instead of drifting into per-worktree copies.
+
+## Setup Modes
+
+`pydex setup` always refreshes canonical current views from `.pydex/state`.
+
+Optional compatibility bridge behavior:
+
+- `--compatibility-bridge import`
+  Imports `.codex-memory/*.jsonl` into canonical `.pydex/state` and rebuilds current views.
+- `--compatibility-bridge export`
+  Refreshes canonical current views, then explicitly exports canonical ledgers to `.codex-memory/`.
+
+## Status And Resume
+
+- `pydex status` summarizes the current plan and work queues from canonical runtime state.
+- `pydex resume` surfaces the next ready `work_id`, packet title, and handoff target.
+- If canonical state has not been initialized but a compatible `.codex-memory/` bridge exists, both commands tell the operator to run `pydex setup --compatibility-bridge import`.
+
+## Config Discovery
+
+Project-local operator config lives in `config/pydex.yaml` when present.
+
+Supported keys:
+
+- `compatibility_bridge_mode`
+- `launch_default_command`
+- `logging_profile`
+
+Environment variables with the `PYDEX_` prefix override YAML values.
+
+## Planning Surface
+
+- `pydex plan draft` creates a planning draft or surfaces the highest-value unresolved intent
+  questions.
+- `pydex plan draft --accept-assumptions --preview` lets the operator inspect a full planning
+  package without mutating canonical state.
+- `pydex plan show` returns the current accepted plan revision, revision-bound intent summary,
+  current packet statuses, and packet order from canonical replay.
+- `pydex plan review` runs the deterministic local Socratic hardening pass against the current
+  canonical plan.
+
+## Team Surface
+
+- `pydex team inspect` shows the current conservative orchestration posture.
+- `pydex team plan` selects a worker wave only from explicitly parallel-safe develop packets with
+  non-overlapping write scopes.
+- `pydex team provision` creates worktrees under the managed sibling root and moves the selected
+  packets to `in_progress`.
+- `pydex team status` shows the observed lifecycle state of provisioned worktrees and fails
+  closed if the recorded active state no longer matches git or the filesystem.
+- `pydex team close` removes a provisioned worktree lane and records the close event durably.
+
+See [team-orchestration.md](team-orchestration.md)
+for the detailed contract.
