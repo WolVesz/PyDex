@@ -15,4 +15,4 @@ htmlcov/
 docs/plans/pydex-intent-contract.md
 docs/plans/work-070-notes.md
 docs/proofs/*
-
+uv.lock
