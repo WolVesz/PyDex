@@ -8,7 +8,7 @@ from pydex.workflows.plan.models import IntentContract, PlanReviewIssue, PlanRev
 _INITIALIZE_HANDOFFS = {"pydex initialize", "$initialize"}
 _DEVELOP_HANDOFFS = {"pydex develop", "$develop"}
 _REVIEW_HANDOFFS = {"pydex review", "$recursive-review-qa"}
-_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
+_BASE_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
 
 
 class LocalSocraticPlanReviewer:
@@ -118,7 +118,7 @@ class LocalSocraticPlanReviewer:
                 )
             missing_markers = [
                 marker
-                for marker in _MANDATORY_VALIDATION_MARKERS
+                for marker in _mandatory_validation_markers(intent)
                 if not any(marker in command for command in packet.validation_commands)
             ]
             if missing_markers:
@@ -130,7 +130,8 @@ class LocalSocraticPlanReviewer:
                         rationale=(
                             "Python-first packets should carry the strongest realistic local "
                             "harness, "
-                            "including tests, typing, lint, and dependency audit."
+                            "including tests, typing, lint, dependency audit, and the PyPlexity "
+                            "quality gate."
                         ),
                         recommendation=(
                             "Add validation commands for: " + ", ".join(missing_markers) + "."
@@ -341,3 +342,11 @@ class LocalSocraticPlanReviewer:
             )
 
         return issues
+
+
+def _mandatory_validation_markers(intent: IntentContract) -> tuple[str, ...]:
+    """Return required validation markers for the current planning intent."""
+
+    if any("pyplexity" in item.casefold() for item in intent.accepted_defaults):
+        return (*_BASE_MANDATORY_VALIDATION_MARKERS, "pyplexity")
+    return _BASE_MANDATORY_VALIDATION_MARKERS

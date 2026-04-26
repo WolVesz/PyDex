@@ -1,5 +1,10 @@
+.codex/
+.codex-memory/
 .venv/
 .pytest_cache/
+.cache/
+pytest-cache-files-*/
+.tmp/
 .ruff_cache/
 .pyright/
 .coverage
@@ -14,5 +19,3 @@ __pycache__/
 htmlcov/
 docs/plans/pydex-intent-contract.md
 docs/plans/work-070-notes.md
-docs/proofs/*
-uv.lock

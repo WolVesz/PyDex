@@ -39,7 +39,7 @@ from pydex.workflows.plan.models import (
 _PYTHON_ACCEPTED_DEFAULTS = [
     "Use `uv` with a repo-local `.venv/`.",
     "Keep tool configuration in `pyproject.toml` and runtime config in `config/*.yaml`.",
-    "Use Pyright, pytest with greater-than-95-percent coverage, Ruff, and `pip-audit`.",
+    "Use Pyright, pytest with greater-than-95-percent coverage, Ruff, `pip-audit`, and PyPlexity.",
     "Prefer Typer for CLIs and FastAPI for APIs.",
     "Keep raw parameterized SQL in `sql/*.sql` and avoid ORM defaults.",
 ]
@@ -442,6 +442,7 @@ class PlanningService:
             "uv run pyright",
             "uv run ruff check .",
             "uv run pip-audit .",
+            "uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json",
         ]
         initialize_packet = WorkPacketRecord(
             timestamp=timestamp,
@@ -1177,7 +1178,7 @@ def _assumed_final_output(profile: PlanningProfile) -> str:
 def _default_success_criteria(profile: PlanningProfile) -> list[str]:
     common = [
         "The requested Python behavior exists and matches the accepted output shape.",
-        "The local harness passes: tests, pyright, ruff, and pip-audit.",
+        "The local harness passes: tests, pyright, ruff, pip-audit, and PyPlexity.",
         "README or relevant examples reflect the delivered behavior.",
     ]
     if profile == "api":

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,59 +25,35 @@ from pydex.paths import (
 )
 
 
-def _repo_root() -> Path:
-    """Return the repository root for packaging-backed path tests."""
+def _ignore_all_project_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a tmp directory behave like it has no PyDex, Python, or Git parent root."""
 
-    return Path(__file__).resolve().parents[1]
+    def no_project_root(_path: Path) -> bool:
+        return False
 
-
-def _venv_python(venv_root: Path) -> Path:
-    """Return the Python executable inside one temporary virtual environment."""
-
-    windows_candidate = venv_root / "Scripts" / "python.exe"
-    if windows_candidate.exists():
-        return windows_candidate
-    return venv_root / "bin" / "python"
+    monkeypatch.setattr(paths_module, "_looks_like_project_root", no_project_root)
+    monkeypatch.setattr(paths_module, "_looks_like_uninitialized_project_root", no_project_root)
 
 
-def _create_venv(venv_root: Path) -> Path:
-    """Create one temporary virtual environment and return its Python executable."""
+def _isolate_markers_to_target(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+    """Make root discovery ignore parent repo markers while preserving target semantics."""
 
-    create_venv = subprocess.run(
-        ["py", "-3.14", "-m", "venv", str(venv_root)],
-        cwd=_repo_root(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    resolved_target = target.resolve()
+    real_project_root = paths_module._looks_like_project_root
+    real_uninitialized_root = paths_module._looks_like_uninitialized_project_root
+
+    def target_project_root(candidate: Path) -> bool:
+        return candidate.resolve() == resolved_target and real_project_root(candidate)
+
+    def target_uninitialized_root(candidate: Path) -> bool:
+        return candidate.resolve() == resolved_target and real_uninitialized_root(candidate)
+
+    monkeypatch.setattr(paths_module, "_looks_like_project_root", target_project_root)
+    monkeypatch.setattr(
+        paths_module,
+        "_looks_like_uninitialized_project_root",
+        target_uninitialized_root,
     )
-    assert create_venv.returncode == 0, create_venv.stdout + create_venv.stderr
-    return _venv_python(venv_root)
-
-
-def _install_committed_wheel(
-    python: Path,
-    wheel_path: Path,
-    *,
-    no_deps: bool,
-) -> None:
-    """Install the committed wheel into one temporary environment."""
-
-    argv = [str(python), "-m", "pip", "install"]
-    if no_deps:
-        argv.append("--no-deps")
-    argv.append(str(wheel_path))
-    install = subprocess.run(
-        argv,
-        cwd=_repo_root(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert install.returncode == 0, install.stdout + install.stderr
 
 
 def test_find_project_root_walks_up_from_nested_path(tmp_path: Path) -> None:
@@ -92,8 +67,109 @@ def test_find_project_root_walks_up_from_nested_path(tmp_path: Path) -> None:
     assert find_project_root(nested) == tmp_path
 
 
-def test_find_project_root_raises_when_repo_shape_is_missing(tmp_path: Path) -> None:
+def test_find_project_root_accepts_initialized_pydex_state_without_pyproject(
+    tmp_path: Path,
+) -> None:
+    """After setup, `.pydex` should identify the project until initialize writes metadata."""
+
+    (tmp_path / ".pydex" / "state").mkdir(parents=True)
+    nested = tmp_path / "docs"
+    nested.mkdir()
+
+    assert find_project_root(nested) == tmp_path
+
+
+def test_find_project_root_prefers_existing_parent_before_uninitialized_fallback(
+    tmp_path: Path,
+) -> None:
+    """Bare-root setup mode should not split runtime state from an existing parent repo."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='parent'\n", encoding="utf-8")
+    nested = tmp_path / "src" / "package"
+    nested.mkdir(parents=True)
+
+    assert find_project_root(nested, allow_uninitialized=True) == tmp_path
+
+
+def test_find_project_root_uses_nested_git_root_before_parent_repo(
+    tmp_path: Path,
+) -> None:
+    """A nested git repo without pyproject should still be a valid bare setup root."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='parent'\n", encoding="utf-8")
+    nested_repo = tmp_path / "examples" / "bare-app"
+    (nested_repo / ".git").mkdir(parents=True)
+
+    assert find_project_root(nested_repo, allow_uninitialized=True) == nested_repo
+
+
+def test_find_project_root_uses_parent_git_root_for_nested_setup(
+    tmp_path: Path,
+) -> None:
+    """Setup mode should reuse a bare Git parent before falling back to the cwd."""
+
+    (tmp_path / ".git").mkdir()
+    nested = tmp_path / "src" / "package"
+    nested.mkdir(parents=True)
+
+    assert find_project_root(nested, allow_uninitialized=True) == tmp_path
+
+
+def test_find_project_root_can_use_explicit_uninitialized_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setup needs an explicit current directory root before project files exist."""
+
+    _ignore_all_project_markers(monkeypatch)
+
+    assert find_project_root(tmp_path, allow_uninitialized=True) == tmp_path
+
+
+def test_find_project_root_rejects_unmarked_directory_without_setup_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict project discovery should still reject empty directories."""
+
+    _ignore_all_project_markers(monkeypatch)
+
+    with pytest.raises(FileNotFoundError):
+        find_project_root(tmp_path)
+
+
+def test_find_project_root_rejects_empty_pydex_directory_without_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stray `.pydex` directory should not mark initialized runtime state."""
+
+    (tmp_path / ".pydex").mkdir()
+    _isolate_markers_to_target(monkeypatch, tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        find_project_root(tmp_path)
+
+
+def test_find_project_root_rejects_bare_git_repo_without_setup_mode(tmp_path: Path) -> None:
+    """Bare git repositories should not become PyDex roots outside setup bootstrap mode."""
+
+    (tmp_path / ".git").mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        find_project_root(tmp_path)
+
+
+def test_find_project_root_raises_when_repo_shape_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Project root detection should fail loudly outside a PyDex repo."""
+
+    def no_project_root(_path: Path) -> bool:
+        return False
+
+    monkeypatch.setattr(paths_module, "_looks_like_project_root", no_project_root)
 
     with pytest.raises(FileNotFoundError):
         find_project_root(tmp_path)
@@ -275,50 +351,25 @@ def test_project_python_executable_falls_back_when_repo_local_venv_is_not_runnab
     assert project_python_executable(tmp_path) == Path(sys.executable)
 
 
-def test_interpreter_supports_pydex_module_requires_a_runnable_cli(tmp_path: Path) -> None:
-    """The readiness probe should fail when a local wheel install is missing runtime deps."""
-
-    committed = sorted((_repo_root() / "dist").glob("pydex-*.whl"))
-    assert committed
-    venv_root = tmp_path / "broken-runtime"
-    python = _create_venv(venv_root)
-    _install_committed_wheel(python, committed[-1], no_deps=True)
-
-    assert (
-        paths_module._interpreter_supports_pydex_module(
-            python,
-            project_root=_repo_root(),
-        )
-        is False
-    )
-
-
-def test_repo_local_venv_probe_prefers_installed_wheel_even_when_project_shadows_pydex(
+def test_interpreter_supports_pydex_module_uses_timeout(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Interpreter selection should not be fooled by a project-local `pydex` shadow package."""
+    """A bad repo-local interpreter probe should fail closed instead of hanging."""
 
-    committed = sorted((_repo_root() / "dist").glob("pydex-*.whl"))
-    assert committed
-    (tmp_path / "pyproject.toml").write_text("[project]\nname='shadow-app'\n", encoding="utf-8")
-    (tmp_path / "pydex").mkdir(parents=True)
-    (tmp_path / "pydex" / "__init__.py").write_text(
-        'raise RuntimeError("shadowed local pydex package")\n',
-        encoding="utf-8",
-    )
-    venv_root = tmp_path / ".venv"
-    python = _create_venv(venv_root)
-    _install_committed_wheel(python, committed[-1], no_deps=False)
+    python = tmp_path / "python.exe"
+    python.write_text("", encoding="utf-8")
 
-    assert (
-        paths_module._interpreter_supports_pydex_module(
-            python,
-            project_root=tmp_path,
-        )
-        is True
-    )
-    assert project_python_executable(tmp_path) == python
-    assert require_auxiliary_operator_python(tmp_path) == python
+    def fake_run(*_args: object, **kwargs: object) -> object:
+        assert kwargs["timeout"] == paths_module.PYDEX_MODULE_PROBE_TIMEOUT_SECONDS
+        raise paths_module.subprocess.TimeoutExpired(cmd=str(python), timeout=1)
+
+    monkeypatch.setattr(paths_module.subprocess, "run", fake_run)
+
+    assert paths_module._interpreter_supports_pydex_module(
+        python,
+        project_root=tmp_path,
+    ) is False
 
 
 def test_package_root_points_to_installed_package_dir() -> None:

@@ -26,40 +26,24 @@ from pydex.workflows.initialize.models import (
     InitializeRunReport,
 )
 
-_BOOTSTRAP_ACCEPTED_DEFAULTS = (
-    "Use `uv` with a repo-local `.venv/`.",
-    "Keep tool configuration in `pyproject.toml` and runtime config in `config/*.yaml`.",
-    "Use Pyright, pytest with greater-than-95-percent coverage, Ruff, and `pip-audit`.",
-    "Prefer Typer for CLIs and FastAPI for APIs.",
-    "Keep raw parameterized SQL in `sql/*.sql` and avoid ORM defaults.",
-)
-
 
 class InitializeWorkflowService:
     """Inspect and apply the native PyDex initialize workflow."""
 
     def __init__(self, start: Path | None = None):
         self.start = (start or Path.cwd()).resolve()
-        try:
-            self.runtime = RuntimeStateService(self.start)
-        except FileNotFoundError:
-            self.runtime = None
-            project_root = self.start
-        else:
-            project_root = self.runtime.layout.project_root
+        self.runtime = RuntimeStateService(self.start)
+        project_root = self.runtime.layout.project_root
         self.initializer = InitializeRuntimeService(project_root)
 
     def inspect_current_project(self) -> InitializeInspectReport:
         """Inspect the active project and report the resolved initialize posture."""
 
-        if self.runtime is None:
-            context = self._bootstrap_context()
-        else:
-            snapshot = self.runtime.derive_current_views()
-            context = self._build_context(
-                snapshot.plan.plan_revision,
-                snapshot.work.next_ready_work_id,
-            )
+        snapshot = self.runtime.derive_current_views()
+        context = self._build_context(
+            snapshot.plan.plan_revision,
+            snapshot.work.next_ready_work_id,
+        )
         inspection = self.initializer.inspect(context)
         status = "blocked" if inspection.blocked_reasons else "ready"
         return InitializeInspectReport(
@@ -95,24 +79,18 @@ class InitializeWorkflowService:
     ) -> InitializeRunReport:
         """Apply initialization for the active project and validate the harness."""
 
-        if self.runtime is None:
-            packet = None
-            context = self._bootstrap_context()
-            plan_revision = context.plan_revision
-            updated_snapshot = None
-        else:
-            snapshot = self.runtime.derive_current_views()
-            plan_revision = snapshot.plan.plan_revision
-            packet = self._packet_for_context(plan_revision, snapshot.work.next_ready_work_id)
-            context = self._build_context(plan_revision, snapshot.work.next_ready_work_id)
-            updated_snapshot = snapshot
+        snapshot = self.runtime.derive_current_views()
+        plan_revision = snapshot.plan.plan_revision
+        packet = self._packet_for_context(plan_revision, snapshot.work.next_ready_work_id)
+        context = self._build_context(plan_revision, snapshot.work.next_ready_work_id)
+        updated_snapshot = snapshot
         execution = self.initializer.apply(
             context,
             allow_toolchain_install=allow_toolchain_install,
         )
         status = "blocked" if execution.blocked_reasons else "initialized"
         next_ready_work_id = execution.inspection.next_ready_work_id
-        if self.runtime is not None and not execution.blocked_reasons and packet is not None:
+        if not execution.blocked_reasons and packet is not None:
             updated_snapshot = self._append_completion_records(
                 packet=packet,
                 execution=execution,
@@ -122,11 +100,7 @@ class InitializeWorkflowService:
         return InitializeRunReport(
             status=status,
             project_root=str(execution.inspection.project_root),
-            plan_revision=(
-                updated_snapshot.plan.plan_revision
-                if updated_snapshot is not None
-                else execution.inspection.plan_revision
-            ),
+            plan_revision=updated_snapshot.plan.plan_revision,
             next_ready_work_id=next_ready_work_id,
             created_files=[str(path) for path in execution.created_files],
             updated_files=[str(path) for path in execution.updated_files],
@@ -155,19 +129,6 @@ class InitializeWorkflowService:
                 )
                 for result in execution.validation_results
             ],
-        )
-
-    def _bootstrap_context(self) -> InitializeContext:
-        """Return a bounded context for greenfield bootstrap outside canonical state."""
-
-        return InitializeContext(
-            plan_revision="bootstrap",
-            next_ready_work_id=None,
-            target_outcome="Bootstrap a Python-first project with PyDex.",
-            desired_final_output="A runnable PyDex-managed Python repository.",
-            purpose="Initialize the repository for disciplined Python development.",
-            accepted_defaults=_BOOTSTRAP_ACCEPTED_DEFAULTS,
-            worktree_policy=None,
         )
 
     def _build_context(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -581,12 +580,11 @@ def test_replay_ignores_later_same_revision_intent_rows_after_authoritative_revi
     assert snapshot.intent.target_outcome == "Build PyDex."
 
 
-def test_live_bootstrap_ledgers_materialize_consistent_current_views(tmp_path: Path) -> None:
-    """The real repo bootstrap ledgers should materialize consistent current views."""
+def test_fixture_bootstrap_ledgers_materialize_consistent_current_views(tmp_path: Path) -> None:
+    """Fixture bootstrap ledgers should materialize consistent current views."""
 
-    repo_root = Path(__file__).resolve().parents[2]
     _create_repo_shape(tmp_path)
-    shutil.copytree(repo_root / ".codex-memory", tmp_path / ".codex-memory")
+    _write_bootstrap_ledgers(tmp_path)
     service = RuntimeStateService(tmp_path)
     snapshot = service.bootstrap_from_codex_memory()
     decisions = read_decision_ledger(tmp_path / ".codex-memory" / "decision-log.jsonl")

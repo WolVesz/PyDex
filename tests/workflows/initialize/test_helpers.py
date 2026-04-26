@@ -13,6 +13,16 @@ from pydex.initialize.service import CommandExecution, InitializeCommand, Initia
 initialize_service_module: Any = import_module("pydex.initialize.service")
 
 
+def _py_uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("py", "-3.14", "-m", "uv")
+
+
+def _missing_uv(_project_root: Path | None = None) -> None:
+    del _project_root
+    return None
+
+
 @pytest.fixture()
 def helper_repo(tmp_path: Path) -> Path:
     """Create a repo for helper-level initialize tests."""
@@ -92,6 +102,7 @@ def test_validation_commands_add_mypy_only_for_pydantic_heavy_projects() -> None
         "lint",
         "typecheck",
         "dependency_audit",
+        "quality_gate",
         "package_import",
     ]
     assert [command.name for command in heavy] == [
@@ -99,6 +110,7 @@ def test_validation_commands_add_mypy_only_for_pydantic_heavy_projects() -> None
         "lint",
         "typecheck",
         "dependency_audit",
+        "quality_gate",
         "mypy",
         "package_import",
     ]
@@ -119,6 +131,8 @@ def test_materialize_uv_command_rewrites_logical_uv_prefix() -> None:
         name="tests",
         argv=("uv", "run", "pytest"),
         display="uv run pytest",
+        timeout_seconds=1800,
+        cwd=Path("subdir"),
     )
 
     materialized = initialize_service_module._materialize_uv_command(
@@ -128,6 +142,8 @@ def test_materialize_uv_command_rewrites_logical_uv_prefix() -> None:
 
     assert materialized.argv == ("py", "-3.14", "-m", "uv", "run", "pytest")
     assert materialized.display == "uv run pytest"
+    assert materialized.timeout_seconds == 1800
+    assert materialized.cwd == Path("subdir")
 
 
 def test_select_python_version_prefers_python_version_file(helper_repo: Path) -> None:
@@ -299,12 +315,21 @@ def test_template_builders_include_expected_contract() -> None:
     assert 'src = ["src", "tests"]' in pyproject
     assert 'include = ["src", "tests"]' in pyproject
     assert 'addopts = "--cov=src --cov-report=term-missing --cov-fail-under=95"' in pyproject
+    assert initialize_service_module._PYPLEXITY_DEPENDENCY in pyproject
+    assert '[tool.pyplexity]' in pyproject
+    assert '[tool.pyplexity.gate]' in pyproject
+    assert "kpi_minimums = { maintainability = 60.0 }" in pyproject
+    assert 'preset = "balanced"' in pyproject
     readme = initialize_service_module._build_readme(
         project_name="sample-app",
         package_dir=Path("sample_app"),
         target_outcome="Build a packaged CLI.",
     )
     assert "uv run pytest --cov=sample_app --cov-report=term-missing --cov-fail-under=95" in readme
+    assert (
+        "uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json"
+        in readme
+    )
     assert "[tool.mypy]" in pyproject
     operator_config = initialize_service_module._build_operator_config()
     assert 'compatibility_bridge_mode: "off"' in operator_config
@@ -318,6 +343,39 @@ def test_template_builders_include_expected_contract() -> None:
     assert "from sample_app.logging_config import JsonFormatter" in smoke_test
     assert "test_logging_helpers_cover_dev_and_exception_paths" in smoke_test
     assert "pydantic.mypy" in initialize_service_module._build_agents_md(True)
+
+
+def test_ensure_pyplexity_config_repairs_partial_existing_tables(helper_repo: Path) -> None:
+    """Brownfield pyprojects should get both required PyPlexity tables."""
+
+    parent_only = helper_repo / "parent-only.toml"
+    parent_only.write_text(
+        "[project]\nname = \"sample\"\n\n[tool.pyplexity]\npreset = \"custom\"\n",
+        encoding="utf-8",
+    )
+    assert initialize_service_module._ensure_pyplexity_config(parent_only, "brownfield")
+    parent_text = parent_only.read_text(encoding="utf-8")
+    assert parent_text.count("[tool.pyplexity]") == 1
+    assert parent_text.count("[tool.pyplexity.gate]") == 1
+    assert 'preset = "custom"' in parent_text
+
+    gate_only = helper_repo / "gate-only.toml"
+    gate_only.write_text(
+        "[project]\nname = \"sample\"\n\n[tool.pyplexity.gate]\n"
+        "kpi_minimums = { maintainability = 70.0 }\n",
+        encoding="utf-8",
+    )
+    assert initialize_service_module._ensure_pyplexity_config(gate_only, "brownfield")
+    gate_text = gate_only.read_text(encoding="utf-8")
+    assert gate_text.count("[tool.pyplexity]") == 1
+    assert gate_text.count("[tool.pyplexity.gate]") == 1
+    assert gate_text.index("[tool.pyplexity]") < gate_text.index("[tool.pyplexity.gate]")
+    assert 'preset = "brownfield"' in gate_text
+    assert "maintainability = 70.0" in gate_text
+
+    complete = helper_repo / "complete.toml"
+    complete.write_text(initialize_service_module._pyplexity_block("balanced"), encoding="utf-8")
+    assert initialize_service_module._ensure_pyplexity_config(complete, "brownfield") is False
 
 
 def test_bootstrap_toolchain_blocks_when_uv_is_missing(
@@ -384,9 +442,11 @@ def test_bootstrap_toolchain_records_install_and_sync_paths(
     )
 
     calls: list[str] = []
+    timeouts: list[int | None] = []
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         calls.append(command.name)
+        timeouts.append(command.timeout_seconds)
         return CommandExecution(
             name=command.name,
             argv=command.argv,
@@ -399,7 +459,7 @@ def test_bootstrap_toolchain_records_install_and_sync_paths(
     monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
     monkeypatch.setattr(
         "pydex.initialize.service._resolve_uv_command_prefix",
-        lambda: ("py", "-3.14", "-m", "uv"),
+        _py_uv_command,
     )
 
     results, blocked = initialize_service_module._bootstrap_toolchain(
@@ -416,6 +476,11 @@ def test_bootstrap_toolchain_records_install_and_sync_paths(
         "sync_dependencies",
     ]
     assert calls == ["install_python", "create_venv", "sync_dependencies"]
+    assert timeouts == [
+        initialize_service_module.VALIDATION_COMMAND_TIMEOUT_SECONDS,
+        initialize_service_module.VALIDATION_COMMAND_TIMEOUT_SECONDS,
+        initialize_service_module.VALIDATION_COMMAND_TIMEOUT_SECONDS,
+    ]
 
 
 def test_apply_scaffold_updates_existing_repo_for_pydantic_heavy_profile(
@@ -477,13 +542,16 @@ def test_apply_scaffold_updates_existing_repo_for_pydantic_heavy_profile(
     assert helper_repo / ".python-version" in result.preserved_files
     assert helper_repo / "README.md" in result.preserved_files
     assert helper_repo / "AGENTS.md" in result.preserved_files
-    assert helper_repo / ".gitignore" in result.preserved_files
+    assert helper_repo / ".gitignore" in result.updated_files
     assert helper_repo / "src" / "sample_app" / "__init__.py" in result.preserved_files
     assert helper_repo / "src" / "sample_app" / "logging_config.py" in result.created_files
     assert helper_repo / "config" / "logging.yaml" in result.preserved_files
     assert helper_repo / "tests" / "test_smoke.py" in result.preserved_files
     pyproject_content = (helper_repo / "pyproject.toml").read_text(encoding="utf-8")
     assert "[tool.mypy]" in pyproject_content
+    assert "[tool.pyplexity]" in pyproject_content
+    assert "[tool.pyplexity.gate]" in pyproject_content
+    assert 'preset = "brownfield"' in pyproject_content
     normalized_operator_config = (helper_repo / "config" / "pydex.yaml").read_text(
         encoding="utf-8"
     )
@@ -582,6 +650,9 @@ def test_apply_scaffold_creates_missing_pyproject_and_preserves_current_operator
     assert helper_repo / "pyproject.toml" in result.created_files
     assert helper_repo / "src" / "sample_app" / "logging_config.py" in result.created_files
     assert helper_repo / "config" / "pydex.yaml" in result.preserved_files
+    assert 'preset = "balanced"' in (helper_repo / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_bootstrap_toolchain_reuses_existing_valid_venv(
@@ -758,6 +829,229 @@ def test_bootstrap_toolchain_uses_no_install_project_when_self_hosted(
     assert seen_argv[1] == ("uv", "sync", "--no-install-project")
 
 
+def test_bootstrap_toolchain_preserves_active_project_operator_venv(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dependency sync should not prune PyDex from the venv running initialize."""
+
+    inspection = InitializeInspection(
+        project_root=helper_repo,
+        project_name="sample-app",
+        module_name="sample_app",
+        profile="cli",
+        python_version="3.14",
+        python_version_source="preferred Python baseline",
+        requires_python=">=3.12",
+        plan_revision="plan-r1",
+        next_ready_work_id="work-010-initialize-project",
+        worktree_policy=None,
+        pydantic_heavy=False,
+        missing_paths=(),
+        scaffold_targets=(),
+        notes=(),
+        blocked_reasons=(),
+        validation_commands=(),
+        uv_command_prefix=("uv",),
+    )
+    scripts_dir = helper_repo / ".venv" / (
+        "Scripts" if initialize_service_module.os.name == "nt" else "bin"
+    )
+    interpreter = scripts_dir / (
+        "python.exe" if initialize_service_module.os.name == "nt" else "python"
+    )
+    seen_argv: list[tuple[str, ...]] = []
+
+    def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        seen_argv.append(command.argv)
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
+    monkeypatch.setattr(initialize_service_module.sys, "executable", str(interpreter))
+
+    results, blocked = initialize_service_module._bootstrap_toolchain(
+        project_root=helper_repo,
+        inspection=inspection,
+        allow_toolchain_install=False,
+        uv_command_prefix=inspection.uv_command_prefix,
+    )
+
+    assert blocked == ()
+    assert [result.name for result in results] == ["create_venv", "sync_dependencies"]
+    assert seen_argv[1] == ("uv", "sync", "--inexact")
+
+
+def test_sync_arguments_install_target_project_when_pydex_is_in_project_venv(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PyDex installed in the target `.venv` should not skip target project install."""
+
+    scripts_dir = helper_repo / ".venv" / (
+        "Scripts" if initialize_service_module.os.name == "nt" else "bin"
+    )
+    interpreter = scripts_dir / (
+        "python.exe" if initialize_service_module.os.name == "nt" else "python"
+    )
+    package_dir = helper_repo / ".venv" / "Lib" / "site-packages" / "pydex"
+
+    monkeypatch.setattr(initialize_service_module.sys, "executable", str(interpreter))
+    monkeypatch.setattr("pydex.initialize.service.package_root", lambda: package_dir)
+
+    assert initialize_service_module._sync_arguments(helper_repo) == ("sync", "--inexact")
+
+
+def _patch_active_project_venv_symlink(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate POSIX venv python resolving to a base interpreter outside `.venv`."""
+
+    scripts_dir = helper_repo / ".venv" / "bin"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    interpreter = scripts_dir / "python"
+    interpreter.write_text("", encoding="utf-8")
+    base_interpreter = helper_repo / "base-python" / "python"
+    base_interpreter.parent.mkdir()
+    base_interpreter.write_text("", encoding="utf-8")
+    original_resolve = initialize_service_module.Path.resolve
+
+    def fake_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        if self == interpreter:
+            return base_interpreter
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(initialize_service_module.Path, "resolve", fake_resolve)
+    monkeypatch.setattr(initialize_service_module.sys, "executable", str(interpreter))
+    monkeypatch.setattr(initialize_service_module.sys, "prefix", str(helper_repo / ".venv"))
+
+
+def test_active_project_venv_detection_handles_symlinked_posix_python(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `.venv/bin/python` symlink should still count as the active project venv."""
+
+    _patch_active_project_venv_symlink(helper_repo, monkeypatch)
+
+    assert initialize_service_module._sync_arguments(helper_repo) == ("sync", "--inexact")
+
+
+def test_operator_dependency_conflicts_detect_active_symlinked_project_venv(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dependency conflict guards should still run for symlinked POSIX venv Python."""
+
+    (helper_repo / "pyproject.toml").write_text(
+        "[project]\n"
+        "name = 'sample-app'\n"
+        "dependencies = ['typer<0.19']\n",
+        encoding="utf-8",
+    )
+    _patch_active_project_venv_symlink(helper_repo, monkeypatch)
+
+    assert initialize_service_module._operator_dependency_conflicts(helper_repo) == (
+        "typer<0.19 conflicts with >=0.19.0",
+    )
+
+
+def test_bootstrap_toolchain_blocks_shared_operator_dependency_conflict(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared operator/project `.venv` should not sync incompatible PyDex deps."""
+
+    (helper_repo / "pyproject.toml").write_text(
+        "[project]\n"
+        "name = 'sample-app'\n"
+        "requires-python = '>=3.12'\n"
+        "dependencies = ['typer<0.19']\n",
+        encoding="utf-8",
+    )
+    inspection = InitializeInspection(
+        project_root=helper_repo,
+        project_name="sample-app",
+        module_name="sample_app",
+        profile="cli",
+        python_version="3.14",
+        python_version_source="preferred Python baseline",
+        requires_python=">=3.12",
+        plan_revision="plan-r1",
+        next_ready_work_id="work-010-initialize-project",
+        worktree_policy=None,
+        pydantic_heavy=False,
+        missing_paths=(),
+        scaffold_targets=(),
+        notes=(),
+        blocked_reasons=(),
+        validation_commands=(),
+        uv_command_prefix=("uv",),
+    )
+    scripts_dir = helper_repo / ".venv" / (
+        "Scripts" if initialize_service_module.os.name == "nt" else "bin"
+    )
+    interpreter = scripts_dir / (
+        "python.exe" if initialize_service_module.os.name == "nt" else "python"
+    )
+
+    seen_argv: list[tuple[str, ...]] = []
+
+    def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        seen_argv.append(command.argv)
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
+    monkeypatch.setattr(initialize_service_module.sys, "executable", str(interpreter))
+
+    results, blocked = initialize_service_module._bootstrap_toolchain(
+        project_root=helper_repo,
+        inspection=inspection,
+        allow_toolchain_install=False,
+        uv_command_prefix=inspection.uv_command_prefix,
+    )
+
+    assert [result.name for result in results] == ["create_venv"]
+    assert seen_argv == [("uv", "venv", "--python", "3.14", ".venv")]
+    assert blocked == (
+        "The project dependency constraints conflict with PyDex's operator runtime in "
+        "the shared `.venv`: typer<0.19 conflicts with >=0.19.0. Loosen those "
+        "constraints or run PyDex from a separate operator environment before syncing "
+        "project dependencies.",
+    )
+
+
+def test_operator_dependency_conflicts_detects_incompatible_wildcard_pins() -> None:
+    """Wildcard equality pins should still block when they cannot satisfy PyDex floors."""
+
+    requirement = initialize_service_module.Requirement("typer==0.18.*")
+    minimum = initialize_service_module.Version("0.19.0")
+
+    assert initialize_service_module._requirement_conflicts_with_floor(requirement, minimum)
+
+    compatible = initialize_service_module.Requirement("typer==0.19.*")
+    assert not initialize_service_module._requirement_conflicts_with_floor(
+        compatible,
+        minimum,
+    )
+
+
 def test_bootstrap_toolchain_recreates_existing_venv_on_version_drift(
     helper_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -814,6 +1108,58 @@ def test_bootstrap_toolchain_recreates_existing_venv_on_version_drift(
     assert [result.name for result in results] == ["create_venv", "sync_dependencies"]
     assert "--clear" in calls[0][1]
     assert results[0].stdout == "ok"
+
+
+def test_bootstrap_toolchain_blocks_active_project_venv_recreation(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initialize should not clear the `.venv` currently running PyDex."""
+
+    inspection = InitializeInspection(
+        project_root=helper_repo,
+        project_name="sample-app",
+        module_name="sample_app",
+        profile="cli",
+        python_version="3.14",
+        python_version_source="preferred Python baseline",
+        requires_python=">=3.12",
+        plan_revision="plan-r1",
+        next_ready_work_id="work-010-initialize-project",
+        worktree_policy=None,
+        pydantic_heavy=False,
+        missing_paths=(),
+        scaffold_targets=(),
+        notes=(),
+        blocked_reasons=(),
+        validation_commands=(),
+    )
+    _patch_active_project_venv_symlink(helper_repo, monkeypatch)
+    (helper_repo / ".venv" / "pyvenv.cfg").write_text(
+        "home = python\nversion = 3.12.9\n",
+        encoding="utf-8",
+    )
+
+    def fake_run(*_args: object, **_kwargs: object) -> CommandExecution:
+        raise AssertionError("active project `.venv` must not be cleared")
+
+    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
+
+    results, blocked = initialize_service_module._bootstrap_toolchain(
+        project_root=helper_repo,
+        inspection=inspection,
+        allow_toolchain_install=False,
+        uv_command_prefix=("uv",),
+    )
+
+    assert results == ()
+    assert blocked == (
+        "The active PyDex interpreter is running from this repo's `.venv`, "
+        "but initialize selected Python 3.14 and the existing `.venv` uses a different "
+        "version. Recreate `.venv` with the selected Python version, reinstall PyDex "
+        "there, then rerun initialize; PyDex will not clear the environment currently "
+        "running it.",
+    )
 
 
 def test_bootstrap_toolchain_blocks_on_invalid_existing_venv(helper_repo: Path) -> None:
@@ -933,6 +1279,14 @@ def test_bootstrap_toolchain_blocks_when_uv_install_fails(
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root
+        assert command.name == "install_uv"
+        assert command.argv[:3] == (
+            initialize_service_module.sys.executable,
+            "-I",
+            "-m",
+        )
+        assert "--isolated" in command.argv
+        assert command.cwd == Path(initialize_service_module.sys.executable).resolve().parent
         return CommandExecution(
             name=command.name,
             argv=command.argv,
@@ -943,7 +1297,7 @@ def test_bootstrap_toolchain_blocks_when_uv_install_fails(
         )
 
     monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _missing_uv)
 
     results, blocked = initialize_service_module._bootstrap_toolchain(
         project_root=helper_repo,
@@ -1006,6 +1360,59 @@ def test_bootstrap_toolchain_blocks_when_python_install_fails(
 
     assert [result.name for result in results] == ["install_python"]
     assert blocked == ("Unable to prepare Python 3.14 through uv.",)
+
+
+def test_prepare_toolchain_prerequisites_uses_timeout_for_python_install(
+    helper_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-scaffold Python installation should be bounded like post-scaffold bootstrap."""
+
+    inspection = InitializeInspection(
+        project_root=helper_repo,
+        project_name="sample-app",
+        module_name="sample_app",
+        profile="cli",
+        python_version="3.14",
+        python_version_source="preferred Python baseline",
+        requires_python=">=3.12",
+        plan_revision="plan-r1",
+        next_ready_work_id="work-010-initialize-project",
+        worktree_policy=None,
+        pydantic_heavy=False,
+        missing_paths=(),
+        scaffold_targets=(),
+        notes=(),
+        blocked_reasons=(),
+        validation_commands=(),
+    )
+    seen_timeouts: list[int | None] = []
+
+    def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        seen_timeouts.append(command.timeout_seconds)
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
+
+    results, blocked, resolved_uv = initialize_service_module._prepare_toolchain_prerequisites(
+        project_root=helper_repo,
+        inspection=inspection,
+        allow_toolchain_install=True,
+        uv_command_prefix=("uv",),
+    )
+
+    assert [result.name for result in results] == ["install_python"]
+    assert blocked == ()
+    assert resolved_uv == ("uv",)
+    assert seen_timeouts == [initialize_service_module.VALIDATION_COMMAND_TIMEOUT_SECONDS]
 
 
 def test_bootstrap_toolchain_reports_sync_failure(
@@ -1315,73 +1722,29 @@ def test_requires_python_supports_additional_operators() -> None:
     assert initialize_service_module._requires_python_allows_version("!=3.14", "3.14") is False
 
 
-def test_resolve_uv_command_prefix_prefers_userbase_install(
+def test_resolve_uv_command_prefix_delegates_to_shared_resolver(
     helper_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """UV resolution should pick a user-base install when PATH does not expose it."""
+    """Initialize should use the same validated uv resolver as setup/develop/review."""
 
-    userbase = helper_repo / "userbase"
-    scripts_dir = userbase / ("Scripts" if initialize_service_module.os.name == "nt" else "bin")
-    scripts_dir.mkdir(parents=True)
-    executable_name = "uv.exe" if initialize_service_module.os.name == "nt" else "uv"
-    expected_path = scripts_dir / executable_name
-    expected_path.write_text("", encoding="utf-8")
+    seen_roots: list[Path | None] = []
 
-    def fake_which(name: str) -> str | None:
-        del name
-        return None
+    def fake_shared_resolver(
+        *,
+        untrusted_root: Path | None = None,
+    ) -> tuple[str, ...]:
+        seen_roots.append(untrusted_root)
+        return ("uv",)
 
-    monkeypatch.setattr(initialize_service_module.shutil, "which", fake_which)
-    monkeypatch.setattr(initialize_service_module.site, "getuserbase", lambda: str(userbase))
-
-    assert initialize_service_module._resolve_uv_command_prefix() == (str(expected_path.resolve()),)
-
-
-def test_resolve_uv_command_prefix_prefers_path_uv(
-    helper_repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A PATH-visible uv binary should win immediately."""
-
-    del helper_repo
-
-    def fake_which(name: str) -> str | None:
-        if name == "uv":
-            return "C:\\Tools\\uv.exe"
-        return None
-
-    monkeypatch.setattr(initialize_service_module.shutil, "which", fake_which)
-
-    assert initialize_service_module._resolve_uv_command_prefix() == ("C:\\Tools\\uv.exe",)
-
-
-def test_resolve_uv_command_prefix_falls_back_to_windows_py_launcher(
-    helper_repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On Windows, UV resolution should fall back to `py -m uv` when needed."""
-
-    if initialize_service_module.os.name != "nt":
-        pytest.skip("Windows-specific resolution path")
-
-    userbase = helper_repo / "empty-userbase"
-    userbase.mkdir()
-
-    def fake_which(name: str) -> str | None:
-        if name == "py":
-            return "C:\\Windows\\py.EXE"
-        return None
-
-    monkeypatch.setattr(initialize_service_module.shutil, "which", fake_which)
-    monkeypatch.setattr(initialize_service_module.site, "getuserbase", lambda: str(userbase))
-
-    assert initialize_service_module._resolve_uv_command_prefix() == (
-        "C:\\Windows\\py.EXE",
-        f"-{initialize_service_module.sys.version_info.major}.{initialize_service_module.sys.version_info.minor}",
-        "-m",
-        "uv",
+    monkeypatch.setattr(
+        initialize_service_module,
+        "_shared_resolve_uv_command_prefix",
+        fake_shared_resolver,
     )
+
+    assert initialize_service_module._resolve_uv_command_prefix(helper_repo) == ("uv",)
+    assert seen_roots == [helper_repo]
 
 
 def test_materialize_uv_command_passthrough_and_venv_validation(helper_repo: Path) -> None:
@@ -1539,3 +1902,6 @@ def test_required_dev_packages_include_optional_mypy() -> None:
 
     assert '"mypy>=1.11.0"' not in initialize_service_module._required_dev_packages(False)
     assert '"mypy>=1.11.0"' in initialize_service_module._required_dev_packages(True)
+    assert initialize_service_module._PYPLEXITY_DEPENDENCY in (
+        initialize_service_module._required_dev_packages(False)
+    )

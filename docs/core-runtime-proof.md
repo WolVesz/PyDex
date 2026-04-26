@@ -10,7 +10,7 @@ consumer repository instead of being hand-validated from inside the PyDex source
 The executable proof runner is:
 
 ```powershell
-py -3.14 -m uv run python scripts/run_core_runtime_proof.py --scenario full-cli --json
+.\.venv\Scripts\python scripts\run_core_runtime_proof.py --scenario full-cli --json
 ```
 
 Supported scenarios:
@@ -55,15 +55,19 @@ That means the proof intentionally checks:
 - current-state replay and blocked-state reporting survive the transition from bootstrap runner to
   consumer-local operator
 
-## Evidence Bundle
+## Public Evidence Bundle
 
 The proof bundle must produce:
 
-- workflow transcripts for each operator step
-- current-state replay artifacts from `.pydex/current`
-- validation outputs from the consumer repo
+- sanitized public summaries under `docs/proofs/*.json`
+- command names and return codes for each operator step
+- setup/toolchain status
+- workflow status and validation command results
+- current-state replay facts from `.pydex/current`
 - factual proof notes for the packaged operator path
-- durable review artifacts from `.pydex/review`
+
+Raw stdout/stderr, usernames, temp paths, interpreter paths, wheelhouse paths, and absolute local
+paths are kept out of `docs/proofs/`. Optional raw transcripts belong under `.pydex/proofs/raw/`.
 
 ## Current Replacement Standard
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from pydex.models.state import (
 )
 from pydex.review import __main__ as review_main
 from pydex.review import app as review_app_module
+from pydex.review import service as review_service_module
 from pydex.review.service import (
     ReviewValidationExecution,
     ReviewWorkflowService,
@@ -28,6 +30,7 @@ from pydex.review.service import (
     _is_ignored_scope_path,
     _materialize_validation_command,
     _pass_id,
+    _pyplexity_enabled,
     _revision_priority,
     _split_command,
     _validation_name,
@@ -35,6 +38,16 @@ from pydex.review.service import (
 from pydex.state.ledger import write_model_ledgers_atomically
 from pydex.state.replay import _merge_packet_updates
 from pydex.state.service import RuntimeStateService
+
+
+def _py_uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("py", "-3.14", "-m", "uv")
+
+
+def _missing_uv(_project_root: Path | None = None) -> None:
+    del _project_root
+    return None
 
 
 def _seed_review_runtime(project_root: Path) -> None:
@@ -212,7 +225,8 @@ def test_review_helper_functions_cover_merge_revision_and_command_logic(
     assert _validation_name(["uv", "run", "pyright"], 2) == "typecheck"
     assert _validation_name(["uv", "run", "ruff", "check"], 3) == "lint"
     assert _validation_name(["uv", "run", "pip-audit"], 4) == "dependency_audit"
-    assert _validation_name(["python", "-m", "pydex"], 5) == "validation_5"
+    assert _validation_name(["uv", "run", "pyplexity", "check"], 5) == "quality_gate"
+    assert _validation_name(["python", "-m", "pydex"], 6) == "validation_6"
     assert _split_command("uv run pytest tests/review -q")[0] == "uv"
     assert _split_command('"C:/Program Files/Python/python.exe" -m pytest')[0] == (
         "C:/Program Files/Python/python.exe"
@@ -241,7 +255,7 @@ def test_run_validation_commands_fail_closed_without_uv(
     """Validation should fail cleanly when uv cannot be resolved locally."""
 
     _seed_review_runtime(tmp_path)
-    monkeypatch.setattr("pydex.review.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.review.service._resolve_uv_command_prefix", _missing_uv)
 
     service = ReviewWorkflowService(tmp_path)
     packet = service.inspect_current_review("work-049-review-runtime")
@@ -270,7 +284,7 @@ def test_run_validation_commands_convert_startup_failure_to_blocked_reason(
     _seed_review_runtime(tmp_path)
     monkeypatch.setattr(
         "pydex.review.service._resolve_uv_command_prefix",
-        lambda: ("py", "-3.14", "-m", "uv"),
+        _py_uv_command,
     )
 
     def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
@@ -293,6 +307,61 @@ def test_run_validation_commands_convert_startup_failure_to_blocked_reason(
 
     assert results == []
     assert "Could not start review validation command `missing-tool --check`" in blocked[0]
+
+
+def test_run_validation_commands_timeout_becomes_blocked_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review validation subprocesses should be bounded and reported cleanly."""
+
+    _seed_review_runtime(tmp_path)
+    monkeypatch.setattr(
+        "pydex.review.service._resolve_uv_command_prefix",
+        _py_uv_command,
+    )
+
+    def fake_run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        assert kwargs["timeout"] == review_service_module._VALIDATION_COMMAND_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=30, output="partial")
+
+    monkeypatch.setattr("pydex.review.service.subprocess.run", fake_run)
+
+    service = ReviewWorkflowService(tmp_path)
+    packet = WorkPacketRecord(
+        timestamp=datetime.now(tz=UTC),
+        record_type="work_packet",
+        work_id="work-049-review-runtime",
+        status="queued",
+        title="Implement the review runtime",
+        objective="Build the review runtime.",
+        validation_commands=["uv run pytest"],
+    )
+
+    results, blocked = service._run_validation_commands(packet)
+
+    assert len(results) == 1
+    assert results[0].returncode == -9
+    assert results[0].stdout == "partial"
+    assert blocked == [
+        "tests timed out after 1800 seconds: uv run pytest",
+    ]
+
+
+def test_pyplexity_enabled_uses_toml_table_not_text_search(tmp_path: Path) -> None:
+    """Review should only require PyPlexity when the TOML table is actually present."""
+
+    (tmp_path / "pyproject.toml").write_text(
+        "# [tool.pyplexity]\n[project]\nname = 'sample'\n",
+        encoding="utf-8",
+    )
+    assert _pyplexity_enabled(tmp_path) is False
+
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname = 'sample'\n\n[tool.pyplexity]\npreset = 'balanced'\n",
+        encoding="utf-8",
+    )
+    assert _pyplexity_enabled(tmp_path) is True
 
 
 def test_resolve_artifact_paths_accepts_absolute_file_patterns(tmp_path: Path) -> None:

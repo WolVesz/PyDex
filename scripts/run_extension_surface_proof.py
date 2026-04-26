@@ -15,29 +15,41 @@ from typing import Any, Literal, cast
 
 try:
     from scripts.run_core_runtime_proof import (
+        PUBLIC_PROOF_SCHEMA_VERSION,
         CommandRecord,
         _build_wheel,
         _consumer_command_env,
         _install_project_local_operator,
         _repo_root,
         _run_command,
+        _safe_public_text,
         _safe_read_current_views,
-    )
-    from scripts.run_core_runtime_proof import (
-        _system_py as _shared_system_py,
+        _setup_contract_summary,
+        _system_python_command,
+        _workflow_report_summary,
+        public_command_summary,
+        public_current_view_summary,
+        reject_raw_output_path,
+        write_json_payload,
     )
 except ModuleNotFoundError:  # pragma: no cover - direct script execution path
     from run_core_runtime_proof import (  # type: ignore[no-redef]
+        PUBLIC_PROOF_SCHEMA_VERSION,
         CommandRecord,
         _build_wheel,
         _consumer_command_env,
         _install_project_local_operator,
         _repo_root,
         _run_command,
+        _safe_public_text,
         _safe_read_current_views,
-    )
-    from run_core_runtime_proof import (
-        _system_py as _shared_system_py,
+        _setup_contract_summary,
+        _system_python_command,
+        _workflow_report_summary,
+        public_command_summary,
+        public_current_view_summary,
+        reject_raw_output_path,
+        write_json_payload,
     )
 
 type ExtensionScenario = Literal["api", "data", "ml"]
@@ -157,11 +169,6 @@ SCENARIOS: dict[ExtensionScenario, ScenarioConfig] = {
         proof_depth="plan-and-initialize",
     ),
 }
-
-
-def _system_py() -> str:
-    return _shared_system_py()
-
 
 def _make_temp_repo_root(scenario: ExtensionScenario) -> Path:
     return Path(tempfile.gettempdir()) / f"pydex-extension-proof-{scenario}-{uuid.uuid4()}"
@@ -332,9 +339,9 @@ def _implement_api_surface(repo_root: Path, project_name: str) -> None:
             '    assert response.json() == {\"status\": \"ok\"}\n\n\n'
             "def test_greet_endpoint() -> None:\n"
             '    """The greeting endpoint should keep typed boundaries."""\n\n'
-            "    response = CLIENT.post(\"/greet\", json={\"name\": \"Sean\"})\n"
+            "    response = CLIENT.post(\"/greet\", json={\"name\": \"Codex\"})\n"
             "    assert response.status_code == 200\n"
-            '    assert response.json() == {\"message\": \"Hello, Sean!\", \"length\": 4}\n\n\n'
+            '    assert response.json() == {\"message\": \"Hello, Codex!\", \"length\": 5}\n\n\n'
             "def test_greet_endpoint_rejects_whitespace_only_names() -> None:\n"
             '    """Whitespace-only names should fail typed request validation."""\n\n'
             "    response = CLIENT.post(\"/greet\", json={\"name\": \"   \"})\n"
@@ -396,8 +403,8 @@ def _implement_data_surface(repo_root: Path, project_name: str) -> None:
             f"from {project_name}.pipeline import GreetingRow, run_greeting_query\n\n\n"
             "def test_run_greeting_query_uses_parameterized_sql() -> None:\n"
             '    """The data path should keep SQL explicit and deterministic."""\n\n'
-            "    row = run_greeting_query(\" Sean \")\n"
-            "    assert row == GreetingRow(name=\"Sean\", name_length=4)\n\n\n"
+            "    row = run_greeting_query(\" Codex \")\n"
+            "    assert row == GreetingRow(name=\"Codex\", name_length=5)\n\n\n"
             "def test_run_greeting_query_treats_sql_like_input_as_data() -> None:\n"
             '    """SQL-like input should stay a bound parameter, not executable SQL."""\n\n'
             "    candidate = \"Robert'); DROP TABLE greetings; --\"\n"
@@ -435,7 +442,7 @@ def _run_full_profile_workflow(
     sequence = [
         (
             "consumer_sync",
-            [_system_py(), f"-{PYTHON_BASELINE}", "-m", "uv", "sync"],
+            [*_system_python_command(), "-m", "uv", "sync"],
             False,
         ),
         ("develop_inspect", [str(operator_launcher), "develop", "inspect", "--json"], True),
@@ -613,6 +620,44 @@ def _run_suite(selected_scenarios: list[ExtensionScenario]) -> SuiteResult:
     )
 
 
+def public_suite_summary(suite: SuiteResult) -> dict[str, Any]:
+    """Return the public-safe extension proof summary for release evidence."""
+
+    return {
+        "schema_version": PUBLIC_PROOF_SCHEMA_VERSION,
+        "scenario": suite.scenario,
+        "success": suite.success,
+        "commands": [public_command_summary(command) for command in suite.suite_commands],
+        "results": [_public_scenario_summary(result) for result in suite.results],
+        "notes": [_safe_public_text(note) for note in suite.notes],
+    }
+
+
+def _public_scenario_summary(result: ScenarioResult) -> dict[str, Any]:
+    parsed_reports: dict[str, dict[str, object]] = {}
+    for name, payload in result.parsed_reports.items():
+        if isinstance(payload, dict):
+            parsed_reports[name] = _workflow_report_summary(cast(dict[str, Any], payload))
+    setup_payload = result.parsed_reports.get("setup")
+    setup_contracts = (
+        [_setup_contract_summary(cast(dict[str, Any], setup_payload))]
+        if isinstance(setup_payload, dict)
+        else []
+    )
+    return {
+        "scenario": result.scenario,
+        "proof_depth": result.proof_depth,
+        "success": result.success,
+        "failure_reason": _safe_public_text(result.failure_reason),
+        "commands": [public_command_summary(command) for command in result.commands],
+        "setup_contracts": setup_contracts,
+        "workflow_statuses": parsed_reports,
+        "current_views": public_current_view_summary(result.current_views),
+        "proof_notes": [_safe_public_text(note) for note in result.proof_notes],
+        "notes": [_safe_public_text(note) for note in result.notes],
+    }
+
+
 def _emit_stdout(text: str) -> None:
     """Write proof output to stdout without using `print()`."""
 
@@ -633,7 +678,13 @@ def main() -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to write the JSON proof transcript.",
+        help="Optional path to write the public-safe JSON proof summary.",
+    )
+    parser.add_argument(
+        "--raw-output",
+        type=Path,
+        default=None,
+        help="Optional ignored local path to write the full raw proof transcript.",
     )
     parser.add_argument(
         "--json",
@@ -648,10 +699,14 @@ def main() -> int:
     else:
         selected = [cast(ExtensionScenario, args.scenario)]
     suite = _run_suite(selected_scenarios=selected)
-    payload = json.dumps(asdict(suite), indent=2)
+    raw_payload = asdict(suite)
+    summary = public_suite_summary(suite)
+    payload = json.dumps(summary, indent=2)
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(payload + "\n", encoding="utf-8")
+        write_json_payload(args.output, summary)
+    if args.raw_output is not None:
+        reject_raw_output_path(args.raw_output)
+        write_json_payload(args.raw_output, raw_payload)
     if args.json:
         _emit_stdout(payload)
     else:

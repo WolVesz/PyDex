@@ -28,6 +28,21 @@ from pydex.state.service import RuntimeStateService
 from pydex.workflows.initialize.models import InitializeRunReport
 
 
+def _uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("uv",)
+
+
+def _missing_project_root(
+    _start: Path | None = None,
+    *,
+    allow_uninitialized: bool = False,
+) -> Path:
+    del _start
+    del allow_uninitialized
+    raise FileNotFoundError("Could not find a PyDex project root")
+
+
 @pytest.fixture()
 def initialize_cli_repo(tmp_path: Path) -> Path:
     """Create a minimal PyDex-shaped repository root for initialize CLI tests."""
@@ -120,7 +135,7 @@ def test_initialize_inspect_reports_current_plan_state(
 
     _seed_initialize_cli_runtime(initialize_cli_repo)
     monkeypatch.chdir(initialize_cli_repo)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     result = CliRunner().invoke(app, ["initialize", "inspect", "--json"])
 
@@ -132,22 +147,20 @@ def test_initialize_inspect_reports_current_plan_state(
     assert any(path.endswith("config\\pydex.yaml") for path in payload["missing_paths"])
 
 
-def test_initialize_inspect_supports_bare_repo_bootstrap(
+def test_initialize_inspect_requires_setup_before_bare_repo_bootstrap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The CLI should inspect a bare repo path without an existing PyDex runtime."""
+    """Initialize should not be the first PyDex command in a bare directory."""
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.state.layout.find_project_root", _missing_project_root)
 
     result = CliRunner().invoke(app, ["initialize", "inspect", "--json"])
 
-    assert result.exit_code == 0
-    payload = json.loads(result.stdout)
-    assert payload["status"] == "ready"
-    assert payload["plan_revision"] == "bootstrap"
-    assert any(path.endswith("pyproject.toml") for path in payload["missing_paths"])
+    assert result.exit_code == 2
+    assert "Could not find a PyDex project root" in result.stderr
+    assert not (tmp_path / ".pydex").exists()
 
 
 def test_initialize_apply_returns_nonzero_on_blocked_report(
@@ -196,7 +209,7 @@ def test_initialize_apply_real_cli_path_supports_allow_toolchain_install(
 
     _seed_initialize_cli_runtime(initialize_cli_repo)
     monkeypatch.chdir(initialize_cli_repo)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root
@@ -286,7 +299,7 @@ def test_initialize_apply_rerun_keeps_next_non_initialize_packet_ready(
     )
     runtime.write_current_views()
     monkeypatch.chdir(initialize_cli_repo)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root

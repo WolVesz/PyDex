@@ -1,0 +1,95 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  qa:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        run: python -m pip install uv==0.11.7
+
+      - name: Sync dependencies
+        run: uv sync --locked --group dev
+
+      - name: Refresh PyDex runtime state
+        run: uv run pydex setup
+
+      - name: Ruff
+        run: uv run ruff check .
+
+      - name: Pyright
+        run: uv run pyright src tests
+
+      - name: Tests
+        run: >
+          uv run pytest
+          tests/cli
+          tests/workflows/initialize
+          tests/workflows/develop
+          tests/review
+          tests/test_toolchain.py
+          tests/docs
+          tests/test_paths.py
+          tests/state/test_layout.py
+          tests/test_release_contracts.py
+          --cov-reset
+          --cov=src/pydex/cli
+          --cov=src/pydex/config
+          --cov=src/pydex/initialize
+          --cov=pydex.paths
+          --cov=src/pydex/review
+          --cov=src/pydex/state
+          --cov=pydex.toolchain
+          --cov=src/pydex/workflows/develop
+          --cov=src/pydex/workflows/initialize
+          --cov-report=term-missing
+          --cov-fail-under=90
+          -q
+
+      - name: pip-audit
+        run: uv run pip-audit .
+
+      - name: PyPlexity
+        run: uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json
+
+      - name: Build package
+        run: uv build
+
+      - name: Distribution hygiene
+        run: uv run pytest tests/test_release_contracts.py tests/e2e/test_packaging.py --no-cov -q
+
+      - name: Diff whitespace
+        shell: pwsh
+        run: |
+          $emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+          if ("${{ github.event_name }}" -eq "pull_request") {
+            $base = "${{ github.event.pull_request.base.sha }}"
+            $head = "${{ github.event.pull_request.head.sha }}"
+            git diff --check $base $head
+          } elseif ("${{ github.event.before }}" -eq "0000000000000000000000000000000000000000") {
+            git diff --check $emptyTree "${{ github.sha }}"
+          } else {
+            $base = "${{ github.event.before }}"
+            git diff --check $base "${{ github.sha }}"
+          }

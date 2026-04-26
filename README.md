@@ -1,195 +1,316 @@
 # PyDex
 
-PyDex is a Python-native Codex runtime for disciplined Python development workflows.
+PyDex is a Python-native runtime for running Codex work like a real software project.
+
+It gives a repository a durable workflow for AI-assisted development: capture the goal, turn it
+into bounded work packets, initialize the Python project, develop one packet at a time, run the
+same local quality gates every time, and record enough state that a future session can continue
+without guessing.
+
+PyDex is built for Python developers and AI-assisted teams who want Codex to work inside normal
+engineering boundaries: local files, repeatable commands, visible blockers, reviewable scopes, and
+clear handoffs.
+
+## Why PyDex Exists
+
+AI coding sessions often fail for ordinary engineering reasons. The goal gets buried in chat
+history. The next task is unclear after context changes. Tests are run inconsistently. Generated
+hooks point at an old checkout. Parallel edits overlap. Review happens without a stable scope.
+
+PyDex makes those pieces explicit in the repo. The project carries its current intent, plan, work
+queue, blockers, validation commands, review history, local adapters, and public proof summaries.
+Codex and the human operator can inspect the same source of truth.
+
+## What Makes It Valuable
+
+- **Repo-owned workflow state.** `.pydex/` is the canonical local runtime state for plans, current
+  views, review history, integration records, notifications, MCP state, and asset ownership.
+- **Packet-based delivery.** Work is split into bounded packets with dependencies, allowed write
+  paths, forbidden paths, validation commands, stop conditions, and handoff targets.
+- **Fail-closed behavior.** PyDex blocks on missing tools, ambiguous package layouts, unsafe scopes,
+  failed validation, and stale workflow state instead of pretending the repo is ready.
+- **Python-first defaults.** Generated projects use `uv`, a repo-local `.venv/`, pytest coverage,
+  Pyright, Ruff, `pip-audit`, PyPlexity, Typer for CLIs, FastAPI for APIs, and explicit SQL for data
+  paths.
+- **Deterministic quality gate.** PyPlexity adds static maintainability, readability, architecture,
+  and predictability checks beyond tests, type checking, linting, and dependency audit.
+- **Project-local adapters.** Hooks and MCP definitions can be installed into the target checkout so
+  the repo owns its Codex integration points.
+
+## Install
+
+PyDex is distributed from source/GitHub for now. Installation requires GitHub access because PyDex
+depends on PyPlexity directly from GitHub:
+
+```toml
+pyplexity @ git+https://github.com/WolVesz/PyPlexity.git
+```
+
+Recommended install inside the target repo:
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python -m pip install "pydex @ git+https://github.com/WolVesz/PyDex.git"
+.\.venv\Scripts\pydex setup
+```
+
+For local PyDex development, install from a source checkout:
+
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python -m pip install -e <path-to-PyDex>
+.\.venv\Scripts\pydex setup
+```
+
+`pydex setup` is the first PyDex command to run in the target repo. It refreshes runtime views and
+ensures `uv` is available. If `uv` is missing and PyDex is running from an active virtual
+environment, setup installs `uv` into that same environment. If PyDex is not running from a virtual
+environment, setup blocks with guidance instead of installing a global tool.
+Run setup from the directory that should become the PyDex project root. If the directory is empty,
+setup will create the initial `.pydex/` runtime state there. If setup starts from a subdirectory of
+an existing PyDex project, Python project, or Git repository, it uses that existing parent root.
+
+Setup does not create the project scaffold or sync project dependencies. `pydex initialize apply`
+owns the target `.venv/`, `pyproject.toml`, generated config, dev dependencies, and validation
+harness.
+
+## Quickstart
+
+```powershell
+.\.venv\Scripts\pydex setup --json
+.\.venv\Scripts\pydex plan draft `
+  --request "Build a Python CLI for invoice export." `
+  --profile cli `
+  --json
+.\.venv\Scripts\pydex initialize inspect --json
+.\.venv\Scripts\pydex initialize apply --json
+.\.venv\Scripts\pydex develop inspect --json
+.\.venv\Scripts\pydex develop start --json
+.\.venv\Scripts\pydex develop validate --json
+.\.venv\Scripts\pydex review prepare --json
+.\.venv\Scripts\pydex review run --json
+```
+
+The common workflow is:
+
+1. `setup` prepares PyDex state and the local `uv` tool.
+2. `plan draft` turns a request into an accepted intent and ordered work packets.
+3. `initialize apply` creates or repairs the Python baseline and runs the harness.
+4. `develop start` activates one packet.
+5. `develop validate` runs that packet's validation commands.
+6. `review run` reruns the gate, builds a bounded review bundle, and records the result.
+
+Check the repo at any point:
+
+```powershell
+.\.venv\Scripts\pydex doctor
+.\.venv\Scripts\pydex status --json
+.\.venv\Scripts\pydex resume --json
+.\.venv\Scripts\pydex config show --json
+```
+
+## Planning
+
+Planning starts with a plain-language request and produces an intent contract plus executable work
+packets.
+
+```powershell
+.\.venv\Scripts\pydex plan draft `
+  --request "Build an API that accepts CSV uploads and returns validation results." `
+  --profile api `
+  --target-outcome "A tested FastAPI service." `
+  --success-criterion "pytest, pyright, ruff, pip-audit, and PyPlexity pass." `
+  --json
+```
+
+Supported profiles are `cli`, `api`, `data`, and `ml`.
+
+Useful planning commands:
+
+```powershell
+.\.venv\Scripts\pydex plan draft --request "Build a Python CLI." --profile cli --preview --json
+.\.venv\Scripts\pydex plan show --json
+.\.venv\Scripts\pydex plan review --json
+```
+
+PyDex treats the current accepted plan as authoritative. If a new request does not fit the active
+roadmap, planning blocks instead of silently replacing the work direction.
+
+## Initialize
+
+Initialize prepares the target repo for Python development.
+
+```powershell
+.\.venv\Scripts\pydex initialize inspect --json
+.\.venv\Scripts\pydex initialize apply --json
+```
+
+Initialize can create or repair:
+
+- `.python-version`
+- `pyproject.toml`
+- `README.md`
+- `AGENTS.md`
+- `.gitignore`
+- `config/logging.yaml`
+- `config/pydex.yaml`
+- `src/<module>/__init__.py`
+- `src/<module>/logging_config.py`
+- `tests/test_smoke.py`
+- repo-local `.venv/` and dependency sync through `uv`
+
+Generated projects include `[tool.pyplexity]` with:
+
+- `preset = "balanced"` for new projects
+- `preset = "brownfield"` for existing projects
+- `json_out = ".pydex/artifacts/pyplexity.json"`
+- excludes for `.pydex/`, `.codex/`, `.codex-memory/`, `.venv/`, caches, builds, generated/vendor
+  paths, and `docs/proofs/`
+
+See [docs/initialize-engine.md](docs/initialize-engine.md).
+
+## Develop
+
+Develop runs one packet at a time and enforces packet write boundaries.
+
+```powershell
+.\.venv\Scripts\pydex develop inspect --json
+.\.venv\Scripts\pydex develop start --json
+.\.venv\Scripts\pydex develop validate --json
+.\.venv\Scripts\pydex develop complete --summary "Completed the packet." --json
+```
+
+When PyPlexity runs, PyDex reports it as `quality_gate`. Exit code `1` blocks as a quality failure;
+exit code `2` blocks as a configuration or runtime failure. The JSON report is written to:
+
+```text
+.pydex/artifacts/pyplexity.json
+```
+
+See [docs/develop-engine.md](docs/develop-engine.md).
+
+## Review
+
+Review reruns the packet harness, builds a bounded review bundle, and records clean, blocked, or
+needs-fixes outcomes.
+
+```powershell
+.\.venv\Scripts\pydex review inspect --json
+.\.venv\Scripts\pydex review prepare --json
+.\.venv\Scripts\pydex review run --json
+.\.venv\Scripts\python -m pydex.review history --json
+```
+
+When a project has `[tool.pyplexity]`, review requires the PyPlexity validation command for a clean
+pass.
+
+See [docs/review-engine.md](docs/review-engine.md).
+
+## Advanced Features
+
+Team/worktree orchestration:
+
+```powershell
+.\.venv\Scripts\pydex team inspect --json
+.\.venv\Scripts\pydex team plan --max-workers 2 --json
+.\.venv\Scripts\pydex team provision --max-workers 2 --json
+.\.venv\Scripts\pydex team status --json
+.\.venv\Scripts\pydex team close --work-id work-100-alpha --force --json
+```
+
+Project-local adapters:
+
+```powershell
+.\.venv\Scripts\python -m pydex.assets install --json
+.\.venv\Scripts\python -m pydex.hooks install --json
+.\.venv\Scripts\python -m pydex.mcp install --json
+.\.venv\Scripts\python -m pydex.notifications scan --json
+```
+
+Read-mostly MCP surfaces:
+
+- `memory-state` for current intent, plan, work, blockers, and snapshots
+- `repo-intel` for repo layout, repo-map entities, and harness summaries
+
+## Runtime Files
+
+- `.pydex/` is canonical local runtime state.
+- `.pydex/current/*.json` are derived current views.
+- `.pydex/state/*.jsonl` are append-only ledgers.
+- `.pydex/review/` stores review bundles and pass history.
+- `.pydex/artifacts/pyplexity.json` stores the latest PyPlexity JSON result.
+- `.codex-memory/` is an ignored local compatibility bridge when explicitly exported.
+- `.codex/pydex/` is an ignored local adapter install target.
+- `config/pydex.yaml` stores project-local operator settings.
+
+Do not commit generated runtime state, raw proof transcripts, virtual environments, caches, or local
+adapter outputs.
 
 ## Current Status
 
-The package foundation, canonical runtime-state layer, packaged operator CLI, project-local
-asset ownership framework, native planning engine, native initialize engine, native
-develop engine, native review runtime, core runtime proof, conservative team orchestration,
-merge supervision, hooks and notifications, MCP state tooling, and release hardening are
-complete. The final scoped packet, `work-095-extension-surface-proof`, is now complete with
-a seeded external fixture evidence bundle for the API and data execution paths plus the ML
-planning-and-initialize posture path.
+The scoped release plan is complete. The strongest release claim is for CLI-first Python
+repositories. API and data extension paths are proven through seeded external fixture workflows.
+The ML path is proven through planning and initialize posture so PyDex can preserve PyTorch and
+PyTorch Lightning defaults without making heavyweight training installs part of the first release
+bar.
 
-## Engineering Baseline
+Validated packaged support floor: Python `3.14`.
 
-- Python-first, CLI-first
-- Validated packaged support floor: Python `3.14`
-- `uv` with a local `.venv/`
-- Typer for CLI surfaces
-- Pyright for static typing
-- Ruff for linting and import normalization
-- pytest with `>95%` coverage
-- `pip-audit` for dependency auditing
-- Runtime configuration in `config/*.yaml`
-- Tool configuration in `pyproject.toml`
-- Set `PYDEX_LOGGING_PROFILE=prod` to switch the runtime logger to JSON output.
-- `.pydex/` is the canonical runtime-state root.
-- `.codex-memory/` is an explicit compatibility bridge, not a default mirror.
+## Release Evidence
 
-## Quick Start
+Public proof evidence lives in `docs/proofs/*.json` as sanitized summaries. These files include
+scenario names, success state, command names, return codes, setup/toolchain status, workflow status,
+and validation command results. They do not include raw stdout/stderr, usernames, temp paths,
+interpreter paths, wheelhouse paths, or absolute local paths.
+
+Raw local proof transcripts are optional and ignored under `.pydex/proofs/raw/`.
 
 ```powershell
-py -3.14 -m uv sync
-py -3.14 -m uv run pytest --cov=src --cov-report=term-missing --cov-fail-under=95
-py -3.14 -m uv run pyright
-py -3.14 -m uv run ruff check .
-py -3.14 -m uv run pip-audit
+.\.venv\Scripts\python scripts\run_core_runtime_proof.py `
+  --scenario full-cli `
+  --output docs\proofs\work-050-full-cli-proof.json `
+  --raw-output .pydex\proofs\raw\work-050-full-cli-proof.raw.json `
+  --json
+
+.\.venv\Scripts\python scripts\run_extension_surface_proof.py `
+  --scenario all `
+  --output docs\proofs\work-095-extension-surface-proof.json `
+  --raw-output .pydex\proofs\raw\work-095-extension-surface-proof.raw.json `
+  --json
 ```
 
-Once the environment is synced, the package entrypoint is available through:
+## Developing PyDex Itself
 
 ```powershell
-py -3.14 -m uv run pydex --help
+py -3.14 -m venv .venv
+.\.venv\Scripts\python -m pip install uv==0.11.7
+.\.venv\Scripts\uv sync --locked --group dev
+.\.venv\Scripts\pydex setup
 ```
 
-The packaged operator surface now includes:
+Run the baseline harness:
 
 ```powershell
-py -3.14 -m uv run pydex doctor
-py -3.14 -m uv run pydex setup
-py -3.14 -m uv run pydex status
-py -3.14 -m uv run pydex resume
-py -3.14 -m uv run pydex launch --dry-run status
-py -3.14 -m uv run pydex config show --json
+.\.venv\Scripts\python -m pytest --cov=src --cov-report=term-missing --cov-fail-under=90
+.\.venv\Scripts\pyright src tests
+.\.venv\Scripts\ruff check .
+.\.venv\Scripts\pip-audit .
+.\.venv\Scripts\pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json
+git diff --check
 ```
 
-The planning surface is now available through:
+## Documentation
 
-```powershell
-py -3.14 -m uv run pydex plan draft --request "Build a Python CLI." --profile cli --json
-py -3.14 -m uv run pydex plan draft --request "Build a Python CLI." --profile cli --accept-assumptions --preview --json
-py -3.14 -m uv run pydex plan show --json
-py -3.14 -m uv run pydex plan review --json
-```
-
-Active-roadmap planning is packet-authoritative. In practice, that means `pydex plan draft`
-will block incompatible replans against the current executable roadmap and can safely realign
-the current intent back to that roadmap if an older same-revision intent row drifted.
-
-The initialize surface is now available through:
-
-```powershell
-py -3.14 -m uv run pydex initialize inspect --json
-py -3.14 -m uv run pydex initialize apply --json
-py -3.14 -m uv run pydex initialize apply --allow-toolchain-install --json
-```
-
-`pydex initialize apply` now normalizes the Python-first repo baseline, repairs legacy
-operator-config bridge-mode values when needed, reuses a matching valid repo-local `.venv/`,
-recreates a drifted `.venv/`, normalizes existing minimal `pyproject.toml` files into a
-runnable baseline, generates a project-local `src/<module>/logging_config.py` helper for
-consumer repos, reuses flat or `src/` package roots when they already exist, blocks ambiguous
-multi-package layouts instead of guessing, blocks conflicting `.python-version` pins before
-mutation, blocks unsupported dynamic-version projects before `uv sync`, isolates initialize-run
-coverage from the repo's default `.coverage` database, runs `uv sync`, and enforces the post-init
-harness before handing the repo to development. When you bootstrap an external repo that is not initialized yet, run PyDex
-from an already installed environment or binary instead of `uv run pydex ...` inside that
-target repo, because `uv` parses the target `pyproject.toml` before PyDex can repair it.
-
-The develop surface is now available through:
-
-```powershell
-py -3.14 -m uv run pydex develop inspect --json
-py -3.14 -m uv run pydex develop start --json
-py -3.14 -m uv run pydex develop validate --json
-py -3.14 -m uv run pydex develop complete --summary "Completed the packet." --json
-py -3.14 -m uv run pydex develop block --summary "Blocked on validation." --reason "Tests failed." --json
-py -3.14 -m uv run pydex develop decision --kind architecture --summary "Keep serial execution." --rationale "Packet execution should stabilize before orchestration expands." --json
-```
-
-`pydex develop` resolves the single active develop packet first and falls back to the current
-`next_ready_work_id` when no develop packet is active. It fails closed on packet-authority
-ambiguity, enforces changed-file scope against the current packet's `allowed_write_paths` and
-`forbidden_write_paths`, records progress and session checkpoints durably in `.pydex/state`,
-and reruns the packet validation commands before it allows a `done` transition. Pre-existing
-dirty files do not block a queued or ready packet before activation; once the packet is active,
-scope checks tighten to the files changed during that packet's active window. If `git status` is
-unavailable, PyDex fails closed instead of pretending packet write-boundary checks still ran, and
-blocked `decision` calls now return the same machine-readable JSON report shape as the other
-develop commands. The packet-local pytest command uses `--no-cov` so targeted develop-engine
-validation does not inherit the repo-wide coverage gate. See
-[docs/develop-engine.md](docs/develop-engine.md)
-for the full contract.
-
-The review surface is now available through:
-
-```powershell
-py -3.14 -m uv run pydex review inspect --json
-py -3.14 -m uv run pydex review prepare --json
-py -3.14 -m uv run pydex review run --json
-py -3.14 -m uv run python -m pydex.review history --json
-```
-
-`pydex review` derives a bounded review scope from the target packet and its done dependency
-chain, runs the packet validation commands before review, persists the current review bundle in
-`.pydex/review/current-review.json`, records pass history in `.pydex/review/pass-history.jsonl`,
-and emits deterministic reviewer outcomes for architecture, engineering, testing, optimization,
-and Python-specific perspectives. Explicit `--work-id` review is supported for targeted rechecks
-of review-target packets, including completed-packet rechecks when you need to re-run the review
-after a later fix. The runtime fails closed when the review harness is broken, when a targeted
-packet is already blocked, when a packet does not hand off through the native review workflow, or
-when packet scope points outside the repo boundary. Review scope stays bounded to project-local
-concrete files within the allowed packet scope minus forbidden packet scope, and blocked prepare
-or run outcomes are also persisted as durable review artifacts for operator debugging. If the
-bounded scope resolves to no artifacts, missing tests, or missing documentation, the pass remains
-non-clean. Reviewed Python runtime code is also checked for missing docstrings on modules and
-public symbols, bare `except:` handlers, direct `print()` calls, and TODO/FIXME/HACK comment
-markers. See
-[docs/review-engine.md](docs/review-engine.md)
-for the full contract. Use explicit `--work-id` rechecks only for packets that actually hand off
-through the native review workflow.
-
-The team orchestration surface is now available through:
-
-```powershell
-py -3.14 -m uv run pydex team inspect --json
-py -3.14 -m uv run pydex team plan --max-workers 2 --json
-py -3.14 -m uv run pydex team provision --max-workers 2 --json
-py -3.14 -m uv run pydex team status --json
-py -3.14 -m uv run pydex team close --work-id work-100-alpha --force --json
-```
-
-`pydex team` keeps serial execution as the default and only selects a worker wave when packets are
-explicitly `parallel_safe`, dependency-ready, develop-targeted, and non-overlapping in allowed
-write scope. Provisioned worktrees are created under a managed sibling root and receive a local
-`.pydex/shared-root.txt` pointer so canonical runtime state stays shared through the owner repo's
-`.pydex/` instead of drifting into per-worktree copies. If no safe wave exists, PyDex returns a
-serial fallback recommendation instead of inventing fake parallelism. Force-closing an active lane
-moves that packet to `blocked` so canonical state remains honest. See
-[docs/team-orchestration.md](docs/team-orchestration.md)
-for the full contract.
-
-The project-local asset framework is available through the standalone module command surface:
-
-```powershell
-py -3.14 -m uv run python -m pydex.assets install
-py -3.14 -m uv run python -m pydex.assets status --json
-py -3.14 -m uv run python -m pydex.assets refresh
-py -3.14 -m uv run python -m pydex.assets remove
-```
-
-Project-local operator settings can live in `config/pydex.yaml`. Environment variables with the
-`PYDEX_` prefix override those values. See [docs/operator-cli.md](docs/operator-cli.md)
-for the command contract, [docs/planning-engine.md](docs/planning-engine.md)
-for the intent and packet-generation workflow, and
-[docs/asset-install.md](docs/asset-install.md)
-for the project-local asset ownership model.
-
-The extension-surface proof is documented in
-[docs/extension-surface-proof.md](docs/extension-surface-proof.md),
-and the latest seeded external fixture proof transcript lives at
-[docs/proofs/work-095-extension-surface-proof.json](docs/proofs/work-095-extension-surface-proof.json).
-
-The runtime-state layer can seed canonical current views from the bootstrap planning ledgers when `.pydex/state` is empty, already matches the compatibility snapshot, or the compatibility snapshot is a strict append-only extension of canonical history:
-
-```powershell
-@'
-from pathlib import Path
-from pydex.state import RuntimeStateService
-
-service = RuntimeStateService(Path.cwd())
-service.bootstrap_from_codex_memory()
-'@ | py -3.14 -m uv run python -
-```
+- [docs/operator-cli.md](docs/operator-cli.md)
+- [docs/runtime-state-contract.md](docs/runtime-state-contract.md)
+- [docs/planning-engine.md](docs/planning-engine.md)
+- [docs/initialize-engine.md](docs/initialize-engine.md)
+- [docs/develop-engine.md](docs/develop-engine.md)
+- [docs/review-engine.md](docs/review-engine.md)
+- [docs/team-orchestration.md](docs/team-orchestration.md)
+- [docs/merge-supervision.md](docs/merge-supervision.md)
+- [docs/asset-install.md](docs/asset-install.md)
+- [docs/hooks-and-notifications.md](docs/hooks-and-notifications.md)
+- [docs/mcp-state-tooling.md](docs/mcp-state-tooling.md)
+- [docs/core-runtime-proof.md](docs/core-runtime-proof.md)
+- [docs/extension-surface-proof.md](docs/extension-surface-proof.md)

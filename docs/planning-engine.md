@@ -35,13 +35,13 @@
 
 When a draft is persisted, PyDex appends:
 
-- an accepted `intent_contract` decision in `.codex-memory/decision-log.jsonl`
+- an accepted `intent_contract` decision in canonical `.pydex/state/decision-log.jsonl`
 - an accepted `plan_revision` row plus executable packet projection when no active plan exists
 - or a revision-bound intent update that preserves the active executable packet set when the
   current roadmap is already in flight
 - a queued work-status row for the first dependency-ready packet when a new packet projection is
   created
-- planning session events in `.codex-memory/session-ledger.jsonl`
+- planning session events in canonical `.pydex/state/session-ledger.jsonl`
 
 The canonical `.pydex/current` views are then regenerated from those append-only ledgers.
 
@@ -65,7 +65,7 @@ The local review fails closed when:
 Generated packets preserve the accepted Python-first defaults:
 
 - `uv` with a local `.venv/`
-- Pyright, Ruff, pytest with `>95%` coverage, and `pip-audit`
+- Pyright, Ruff, pytest with `>95%` coverage, `pip-audit`, and PyPlexity
 - Typer for CLI surfaces
 - FastAPI for API surfaces
 - raw parameterized SQL for data-heavy paths

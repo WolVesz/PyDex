@@ -5,10 +5,10 @@ This repository is the source code for PyDex, a Python-native Codex runtime.
 ## Working Rules
 
 - Keep all implementation inside this repository.
-- Do not edit `C:\Users\Sean\.codex\skills\**` as part of this project.
+- Do not edit a user's global Codex skill directory as part of this project.
 - Prefer serial execution unless a packet explicitly proves parallel safety.
 - Treat `.pydex/` as the canonical runtime state root.
-- Treat `.codex-memory/` in this repo as an explicit compatibility bridge and bootstrap history source.
+- Treat `.codex-memory/` as an explicit local compatibility bridge, not tracked source.
 
 ## Engineering Defaults
 
@@ -16,7 +16,7 @@ This repository is the source code for PyDex, a Python-native Codex runtime.
 - Keep tool configuration in `pyproject.toml`.
 - Keep runtime configuration in `config/*.yaml`.
 - Prefer Typer for CLI surfaces.
-- Use Pyright, Ruff, pytest coverage, and `pip-audit` in the baseline harness.
+- Use Pyright, Ruff, pytest coverage, `pip-audit`, and PyPlexity in the baseline harness.
 - Require docstrings on modules, classes, and non-trivial functions.
 - Treat Python `3.14` as the currently proven packaged support floor until a broader matrix is validated.
 

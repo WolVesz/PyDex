@@ -48,11 +48,18 @@ class RuntimeLayout:
         return self.current_root / CURRENT_VIEW_FILES[view_name]
 
 
-def build_runtime_layout(start: Path | None = None) -> RuntimeLayout:
+def build_runtime_layout(
+    start: Path | None = None,
+    *,
+    allow_uninitialized: bool = False,
+) -> RuntimeLayout:
     """Resolve the runtime layout for the active project."""
 
-    project_root = find_project_root(start)
-    owner_root = runtime_owner_root(project_root)
+    project_root = find_project_root(start, allow_uninitialized=allow_uninitialized)
+    owner_root = runtime_owner_root(
+        project_root,
+        allow_uninitialized=allow_uninitialized,
+    )
     runtime_root = owner_root / ".pydex"
     state_root = runtime_root / "state"
     current_root = runtime_root / "current"

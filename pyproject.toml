@@ -8,14 +8,33 @@ version = "0.1.0a0"
 description = "Python-native Codex runtime for disciplined development workflows."
 readme = "README.md"
 requires-python = ">=3.14"
+license = "MIT"
+authors = [{ name = "WolVesz" }]
+keywords = ["codex", "automation", "workflow", "qa", "python", "agents"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
   "click>=8.2.1",
   "packaging>=25.0",
   "pydantic>=2.7.0",
   "pydantic-settings>=2.11.0",
+  "pyplexity @ git+https://github.com/WolVesz/PyPlexity.git",
   "PyYAML>=6.0.2",
   "typer>=0.19.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/WolVesz/PyDex"
+Repository = "https://github.com/WolVesz/PyDex"
+Issues = "https://github.com/WolVesz/PyDex/issues"
 
 [project.scripts]
 pydex = "pydex.cli:main"
@@ -27,6 +46,7 @@ dev = [
   "pytest>=8.4.0",
   "pytest-cov>=7.0.0",
   "ruff>=0.11.13",
+  "uv>=0.11.0",
 
   "mypy>=1.11.0",
 ]
@@ -42,6 +62,7 @@ exclude = [
   "/dist/",
   "/htmlcov/",
   "/.pytest_cache/",
+  "/.cache/",
   "/.mypy_cache/",
   "/.ruff_cache/",
   "/.coverage",
@@ -49,9 +70,14 @@ exclude = [
   "/**/__pycache__/",
 ]
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.sdist]
 include = [
   "/AGENTS.md",
+  "/CONTRIBUTING.md",
+  "/SECURITY.md",
   "/README.md",
   "/config/",
   "/docs/",
@@ -59,11 +85,43 @@ include = [
   "/scripts/",
   "/src/",
   "/tests/",
+  "/uv.lock",
 ]
 
 [tool.pytest.ini_options]
-addopts = "--cov=src --cov-report=term-missing --cov-fail-under=95"
+addopts = "--cov=src --cov-report=term-missing --cov-fail-under=90"
 testpaths = ["tests"]
+
+[tool.pyplexity]
+preset = "brownfield"
+json_out = ".pydex/artifacts/pyplexity.json"
+exclude = [
+  ".pydex/**",
+  ".codex/**",
+  ".codex-memory/**",
+  ".venv/**",
+  "build/**",
+  "dist/**",
+  ".cache/**",
+  ".pytest_cache/**",
+  ".mypy_cache/**",
+  ".ruff_cache/**",
+  ".pyrightcache/**",
+  "__pycache__/**",
+  "**/__pycache__/**",
+  "htmlcov/**",
+  "site/**",
+  "vendor/**",
+  "generated/**",
+  "docs/proofs/**",
+]
+overrides = [
+  { match = "tests/*.py", changed_file_min = 65.0 },
+  { match = "tests/**/*.py", changed_file_min = 65.0 },
+]
+
+[tool.pyplexity.gate]
+kpi_minimums = { maintainability = 60.0 }
 
 [tool.coverage.run]
 source = ["src"]

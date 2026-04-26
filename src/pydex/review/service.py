@@ -7,10 +7,7 @@ import ctypes
 import glob
 import os
 import shlex
-import shutil
-import site
 import subprocess
-import sys
 import tokenize
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,7 +15,16 @@ from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from io import StringIO
 from pathlib import Path
+from typing import cast
 from uuid import uuid4
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:  # pragma: no cover - optional fallback
+        tomllib = None  # type: ignore[assignment]
 
 from pydex.models.state import (
     ProgressRecord,
@@ -49,11 +55,14 @@ from pydex.state.ledger import (
 )
 from pydex.state.replay import materialize_current_packets
 from pydex.state.service import RuntimeStateService
+from pydex.toolchain import resolve_uv_command_prefix as _shared_resolve_uv_command_prefix
 
 _REVIEW_HANDOFFS = {"$recursive-review-qa", "pydex review"}
 _DONE_STATUSES = {"completed", "done", "resolved"}
 _ACTIVE_STATUSES = {"active", "in_progress"}
-_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
+_BASE_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
+_VALIDATION_COMMAND_TIMEOUT_SECONDS = 30 * 60
+_VALIDATION_OUTPUT_LIMIT = 4000
 _REVIEWER_ROLES = (
     "Solution Architect",
     "Software Engineer",
@@ -63,8 +72,10 @@ _REVIEWER_ROLES = (
     "Python Expert",
 )
 _SYSTEM_SCOPE_IGNORES = (
+    ".codex/**",
     ".codex-memory/**",
     ".pydex/**",
+    ".cache/**",
     ".pytest_cache/**",
     ".mypy_cache/**",
     ".ruff_cache/**",
@@ -177,7 +188,7 @@ class ReviewWorkflowService:
                     target_artifact_paths=target_artifact_paths,
                     pass_number=self._next_pass_number(packet.work_id),
                     blocked_reasons=blocked_reasons,
-                    notes=context.notes,
+                    notes=[*context.notes, *_quality_gate_notes(results)],
                     validation_results=[_command_report(entry) for entry in results],
                 )
             )
@@ -206,6 +217,7 @@ class ReviewWorkflowService:
             blocked_reasons=[],
             notes=[
                 *context.notes,
+                *_quality_gate_notes(results),
                 *[f"scope_packet={entry.work_id}" for entry in context.scope_packets],
             ],
             validation_results=[_command_report(entry) for entry in results],
@@ -630,7 +642,7 @@ class ReviewWorkflowService:
         )
         missing_markers = [
             marker
-            for marker in _MANDATORY_VALIDATION_MARKERS
+            for marker in _mandatory_validation_markers(Path(prepared.project_root))
             if not any(marker in result.display for result in prepared.validation_results)
         ]
 
@@ -1093,7 +1105,7 @@ class ReviewWorkflowService:
 
         results: list[ReviewValidationExecution] = []
         blocked_reasons: list[str] = []
-        uv_command_prefix = _resolve_uv_command_prefix()
+        uv_command_prefix = _resolve_uv_command_prefix(self.runtime.layout.project_root)
         for index, display in enumerate(packet.validation_commands, start=1):
             argv = _materialize_validation_command(
                 _split_command(display),
@@ -1109,7 +1121,20 @@ class ReviewWorkflowService:
                     text=True,
                     check=False,
                     shell=False,
+                    timeout=_VALIDATION_COMMAND_TIMEOUT_SECONDS,
                 )
+            except subprocess.TimeoutExpired as exc:
+                result = ReviewValidationExecution(
+                    name=_validation_name(argv, index),
+                    display=display,
+                    argv=argv,
+                    returncode=-9,
+                    stdout=_command_output_text(exc.stdout),
+                    stderr=f"Timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds.",
+                )
+                results.append(result)
+                blocked_reasons.append(_validation_failure_reason(result, display))
+                break
             except OSError as exc:
                 blocked_reasons.append(
                     f"Could not start review validation command `{display}`: {exc}"
@@ -1120,14 +1145,12 @@ class ReviewWorkflowService:
                 display=display,
                 argv=argv,
                 returncode=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
+                stdout=completed.stdout[-_VALIDATION_OUTPUT_LIMIT:],
+                stderr=completed.stderr[-_VALIDATION_OUTPUT_LIMIT:],
             )
             results.append(result)
             if completed.returncode != 0:
-                blocked_reasons.append(
-                    f"{result.name} failed with exit code {completed.returncode}: {display}"
-                )
+                blocked_reasons.append(_validation_failure_reason(result, display))
                 break
         return results, blocked_reasons
 
@@ -1143,6 +1166,14 @@ def _command_report(result: ReviewValidationExecution) -> ReviewCommandReport:
         stdout=result.stdout,
         stderr=result.stderr,
     )
+
+
+def _quality_gate_notes(results: Sequence[ReviewValidationExecution]) -> list[str]:
+    """Return artifact notes for PyPlexity validation when it ran."""
+
+    if any(result.name == "quality_gate" for result in results):
+        return ["PyPlexity JSON artifact: .pydex/artifacts/pyplexity.json"]
+    return []
 
 
 def _revision_priority(record_revision: str | None, selected_revision: str | None) -> int:
@@ -1188,7 +1219,61 @@ def _validation_name(argv: list[str], index: int) -> str:
         return "lint"
     if "pip-audit" in lowered:
         return "dependency_audit"
+    if "pyplexity" in lowered and "check" in lowered:
+        return "quality_gate"
     return f"validation_{index}"
+
+
+def _validation_failure_reason(result: ReviewValidationExecution, display: str) -> str:
+    """Return a public blocker message for a failed review validation command."""
+
+    if result.returncode == -9:
+        return (
+            f"{result.name} timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds: "
+            f"{display}"
+        )
+    if result.name == "quality_gate":
+        if result.returncode == 1:
+            return f"quality_gate failed with exit code 1: {display}"
+        if result.returncode == 2:
+            return f"quality_gate config/runtime error with exit code 2: {display}"
+    return f"{result.name} failed with exit code {result.returncode}: {display}"
+
+
+def _mandatory_validation_markers(project_root: Path) -> tuple[str, ...]:
+    """Return mandatory validation markers for the active project."""
+
+    if _pyplexity_enabled(project_root):
+        return (*_BASE_MANDATORY_VALIDATION_MARKERS, "pyplexity")
+    return _BASE_MANDATORY_VALIDATION_MARKERS
+
+
+def _pyplexity_enabled(project_root: Path) -> bool:
+    """Return whether the project has enabled the generated PyPlexity gate."""
+
+    if tomllib is None:
+        return False
+    pyproject_path = project_root / "pyproject.toml"
+    try:
+        with pyproject_path.open("rb") as handle:
+            payload = cast(dict[str, object], tomllib.load(handle))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    tool_config = payload.get("tool")
+    if not isinstance(tool_config, dict):
+        return False
+    typed_tool_config = cast(dict[str, object], tool_config)
+    return isinstance(typed_tool_config.get("pyplexity"), dict)
+
+
+def _command_output_text(value: bytes | str | None) -> str:
+    """Return a bounded text representation of subprocess timeout output."""
+
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")[-_VALIDATION_OUTPUT_LIMIT:]
+    return value[-_VALIDATION_OUTPUT_LIMIT:]
 
 
 def _split_command(command: str) -> list[str]:
@@ -1217,25 +1302,10 @@ def _split_command(command: str) -> list[str]:
         kernel32.LocalFree(argv_pointer)
 
 
-def _resolve_uv_command_prefix() -> tuple[str, ...] | None:
+def _resolve_uv_command_prefix(project_root: Path | None = None) -> tuple[str, ...] | None:
     """Resolve the executable prefix that should own `uv` commands."""
 
-    uv_path = shutil.which("uv")
-    if uv_path:
-        return (uv_path,)
-
-    scripts_dir = Path(site.getuserbase()) / ("Scripts" if os.name == "nt" else "bin")
-    executable_names = ("uv.exe", "uv") if os.name == "nt" else ("uv",)
-    for executable_name in executable_names:
-        candidate = scripts_dir / executable_name
-        if candidate.exists():
-            return (str(candidate.resolve()),)
-    if os.name == "nt":
-        py_launcher = shutil.which("py")
-        if py_launcher:
-            version = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return (py_launcher, f"-{version}", "-m", "uv")
-    return None
+    return _shared_resolve_uv_command_prefix(untrusted_root=project_root)
 
 
 def _materialize_validation_command(

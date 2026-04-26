@@ -21,8 +21,8 @@ from pydex.state.replay import derive_current_views
 class RuntimeStateService:
     """Facade for canonical runtime-state setup, replay, and compatibility bridging."""
 
-    def __init__(self, start: Path | None = None):
-        self.layout = build_runtime_layout(start)
+    def __init__(self, start: Path | None = None, *, allow_uninitialized: bool = False):
+        self.layout = build_runtime_layout(start, allow_uninitialized=allow_uninitialized)
 
     def ensure_layout(self) -> RuntimeLayout:
         """Create the canonical runtime-state layout if it does not exist yet."""

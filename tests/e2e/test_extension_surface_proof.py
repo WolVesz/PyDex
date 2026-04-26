@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, cast
+
+EXTENSION_PROOF_TIMEOUT_SECONDS = 45 * 60
 
 
 def _repo_root() -> Path:
@@ -22,6 +25,7 @@ def _unexpected_warning_markers() -> tuple[str, ...]:
 
 def _run_extension_proof(
     output_path: Path,
+    raw_output_path: Path,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -31,6 +35,8 @@ def _run_extension_proof(
             "all",
             "--output",
             str(output_path),
+            "--raw-output",
+            str(raw_output_path),
             "--json",
         ],
         cwd=_repo_root(),
@@ -39,6 +45,19 @@ def _run_extension_proof(
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=EXTENSION_PROOF_TIMEOUT_SECONDS,
+    )
+
+
+def _raw_output_path(tmp_path: Path) -> Path:
+    """Return an ignored local raw proof path accepted by the proof runner."""
+
+    return (
+        _repo_root()
+        / ".pydex"
+        / "proofs"
+        / "raw"
+        / f"test-extension-{tmp_path.name}-{uuid.uuid4().hex}.json"
     )
 
 
@@ -65,12 +84,10 @@ def _extension_proof_summary(payload: dict[str, Any]) -> dict[str, Any]:
 
     results: list[dict[str, Any]] = []
     for result in cast(list[dict[str, Any]], payload["results"]):
-        initialize_apply = cast(
-            dict[str, Any],
-            result.get("parsed_reports", {}).get("initialize_apply", {}),
-        )
-        review_run = cast(dict[str, Any], result.get("parsed_reports", {}).get("review_run", {}))
-        current_work = cast(dict[str, Any], result.get("current_views", {}).get("current-work", {}))
+        workflow_statuses = cast(dict[str, Any], result.get("workflow_statuses", {}))
+        initialize_apply = cast(dict[str, Any], workflow_statuses.get("initialize_apply", {}))
+        review_run = cast(dict[str, Any], workflow_statuses.get("review_run", {}))
+        current_work = cast(dict[str, Any], result.get("current_views", {}).get("work", {}))
         results.append(
             {
                 "scenario": result["scenario"],
@@ -87,7 +104,7 @@ def _extension_proof_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "scenario": payload["scenario"],
         "success": payload["success"],
         "suite_command_names": _names_from_commands(
-            cast(list[dict[str, object]], payload["suite_commands"])
+            cast(list[dict[str, object]], payload["commands"])
         ),
         "results": results,
     }
@@ -130,23 +147,25 @@ def test_extension_surface_proof_passes_all_profiles(tmp_path: Path) -> None:
     """PyDex should validate the API, data, and ML extension surfaces end to end."""
 
     output_path = tmp_path / "extension-proof.json"
-    result = _run_extension_proof(output_path)
+    raw_output_path = _raw_output_path(tmp_path)
+    result = _run_extension_proof(output_path, raw_output_path)
 
     assert result.returncode == 0, result.stdout + result.stderr
     payload = cast(dict[str, Any], json.loads(result.stdout))
+    raw_payload = cast(dict[str, Any], json.loads(raw_output_path.read_text(encoding="utf-8")))
     assert output_path.exists()
     assert cast(dict[str, Any], json.loads(output_path.read_text(encoding="utf-8"))) == payload
     assert payload["scenario"] == "all"
     assert payload["success"] is True
-    suite_commands = cast(list[dict[str, object]], payload["suite_commands"])
+    suite_commands = cast(list[dict[str, object]], payload["commands"])
     assert _names_from_commands(suite_commands) == ["build_wheel"]
     docs_text = (_repo_root() / "docs" / "extension-surface-proof.md").read_text(encoding="utf-8")
     readme_text = (_repo_root() / "README.md").read_text(encoding="utf-8")
     assert "seeded temporary external fixture repo" in docs_text
-    assert "planning-and-initialize posture path" in readme_text
-    _assert_no_unexpected_warning_markers(payload)
+    assert "ML path is proven through planning and initialize posture" in readme_text
+    _assert_no_unexpected_warning_markers(raw_payload)
 
-    api_result = _scenario_by_name(payload, "api")
+    api_result = _scenario_by_name(raw_payload, "api")
     api_reports = cast(dict[str, Any], api_result["parsed_reports"])
     api_current_views = cast(dict[str, Any], api_result["current_views"])
     assert api_current_views
@@ -189,7 +208,7 @@ def test_extension_surface_proof_passes_all_profiles(tmp_path: Path) -> None:
         for note in cast(list[str], api_result["proof_notes"])
     )
 
-    data_result = _scenario_by_name(payload, "data")
+    data_result = _scenario_by_name(raw_payload, "data")
     data_reports = cast(dict[str, Any], data_result["parsed_reports"])
     data_current_views = cast(dict[str, Any], data_result["current_views"])
     assert data_current_views
@@ -232,7 +251,7 @@ def test_extension_surface_proof_passes_all_profiles(tmp_path: Path) -> None:
         for note in cast(list[str], data_result["proof_notes"])
     )
 
-    ml_result = _scenario_by_name(payload, "ml")
+    ml_result = _scenario_by_name(raw_payload, "ml")
     ml_reports = cast(dict[str, Any], ml_result["parsed_reports"])
     ml_current_views = cast(dict[str, Any], ml_result["current_views"])
     assert ml_current_views

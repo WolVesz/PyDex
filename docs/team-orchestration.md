@@ -5,11 +5,11 @@
 ## Commands
 
 ```powershell
-py -3.14 -m uv run pydex team inspect --json
-py -3.14 -m uv run pydex team plan --max-workers 2 --json
-py -3.14 -m uv run pydex team provision --max-workers 2 --json
-py -3.14 -m uv run pydex team status --json
-py -3.14 -m uv run pydex team close --work-id work-100-alpha --force --json
+.\.venv\Scripts\pydex team inspect --json
+.\.venv\Scripts\pydex team plan --max-workers 2 --json
+.\.venv\Scripts\pydex team provision --max-workers 2 --json
+.\.venv\Scripts\pydex team status --json
+.\.venv\Scripts\pydex team close --work-id work-100-alpha --force --json
 ```
 
 ## Selection Rules

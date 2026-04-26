@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,9 +13,13 @@ import tempfile
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 PYTHON_BASELINE = "3.14"
+COMMAND_TIMEOUT_SECONDS = 15 * 60
+MCP_PROBE_TIMEOUT_SECONDS = 60
+TIMEOUT_RETURN_CODE = -124
+PUBLIC_PROOF_SCHEMA_VERSION = 1
 
 
 @dataclass(slots=True)
@@ -52,6 +57,15 @@ def _system_py() -> str:
     return shutil.which("py") or "py"
 
 
+def _system_python_command() -> list[str]:
+    """Return a Python command prefix for the proof baseline."""
+
+    current_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if current_version == PYTHON_BASELINE:
+        return [sys.executable]
+    return [_system_py(), f"-{PYTHON_BASELINE}"]
+
+
 def _run_command(
     name: str,
     argv: list[str],
@@ -60,16 +74,20 @@ def _run_command(
     commands: list[CommandRecord],
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        argv,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        result = _timeout_result(name=name, argv=argv, exc=exc)
     commands.append(
         CommandRecord(
             name=name,
@@ -91,17 +109,21 @@ def _run_shell_command(
     commands: list[CommandRecord],
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        command,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        check=False,
-        shell=True,
-    )
+    try:
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+            shell=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        result = _timeout_result(name=name, argv=[command], exc=exc)
     commands.append(
         CommandRecord(
             name=name,
@@ -170,8 +192,7 @@ def _build_wheel(repo_root: Path, commands: list[CommandRecord]) -> Path:
     result = _run_command(
         "build_wheel",
         [
-            _system_py(),
-            f"-{PYTHON_BASELINE}",
+            *_system_python_command(),
             "-m",
             "uv",
             "build",
@@ -201,7 +222,7 @@ def _install_project_local_operator(
     operator_root.mkdir(parents=True, exist_ok=True)
     create_venv = _run_command(
         "create_operator_venv",
-        [_system_py(), f"-{PYTHON_BASELINE}", "-m", "venv", str(operator_root)],
+        [*_system_python_command(), "-m", "venv", str(operator_root)],
         cwd=repo_root,
         commands=commands,
     )
@@ -287,9 +308,9 @@ def _append_cli_implementation(repo_root: Path) -> None:
             '    assert result.stdout.strip() == \"Hello, world!\"\n\n\n'
             "def test_greet_custom_name() -> None:\n"
             '    """The CLI should accept a custom name argument."""\n\n'
-            "    result = RUNNER.invoke(app, [\"greet\", \"--name\", \"Sean\"])\n"
+            "    result = RUNNER.invoke(app, [\"greet\", \"--name\", \"Codex\"])\n"
             "    assert result.exit_code == 0\n"
-            '    assert result.stdout.strip() == \"Hello, Sean!\"\n'
+            '    assert result.stdout.strip() == \"Hello, Codex!\"\n'
         ),
         encoding="utf-8",
     )
@@ -300,7 +321,7 @@ def _append_cli_implementation(repo_root: Path) -> None:
         readme_text += (
             "\n## Usage\n\n"
             "```powershell\n"
-            "uv run sample-cli greet --name Sean\n"
+            "uv run sample-cli greet --name Codex\n"
             "```\n"
         )
         readme.write_text(readme_text, encoding="utf-8")
@@ -377,9 +398,10 @@ def _run_full_cli_workflow(
         raise RuntimeError(msg)
 
     _append_cli_implementation(repo_root)
+    uv_command = _setup_uv_command(commands)
     sync_result = _run_command(
         "consumer_sync",
-        [_system_py(), f"-{PYTHON_BASELINE}", "-m", "uv", "sync"],
+        [*uv_command, "sync"],
         cwd=repo_root,
         commands=commands,
         env=consumer_env,
@@ -435,6 +457,25 @@ def _run_full_cli_workflow(
         commands=commands,
         consumer_env=consumer_env,
     )
+
+
+def _setup_uv_command(commands: list[CommandRecord]) -> list[str]:
+    """Return the uv command reported by the setup step for the consumer repo."""
+
+    for command in reversed(commands):
+        if command.name != "setup":
+            continue
+        payload = _json_stdout_payload(command)
+        if payload is None:
+            break
+        uv_command = payload.get("uv_command")
+        if isinstance(uv_command, list) and all(
+            isinstance(part, str) for part in uv_command
+        ):
+            return cast(list[str], uv_command)
+        break
+    msg = "Setup did not report a runnable uv command."
+    raise RuntimeError(msg)
 
 
 def _run_packaged_adjunct_surfaces(
@@ -534,17 +575,34 @@ def _probe_mcp_server(
             }
         )
     )
-    stdout, stderr = process.communicate(probe_input)
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(
+            probe_input,
+            timeout=MCP_PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.kill()
+        stdout, stderr = process.communicate()
+        stderr = _append_timeout_message(
+            stderr,
+            name=name,
+            timeout=MCP_PROBE_TIMEOUT_SECONDS,
+        )
     commands.append(
         CommandRecord(
             name=name,
             argv=argv,
             cwd=str(server_payload["cwd"]),
-            returncode=process.returncode,
+            returncode=TIMEOUT_RETURN_CODE if timed_out else process.returncode,
             stdout=stdout,
             stderr=stderr,
         )
     )
+    if timed_out:
+        msg = f"{name} timed out after {MCP_PROBE_TIMEOUT_SECONDS} seconds."
+        raise RuntimeError(msg)
     if process.returncode != 0:
         msg = f"{name} failed."
         raise RuntimeError(msg)
@@ -612,6 +670,46 @@ def _find_header_terminator(payload: bytes, start: int) -> tuple[int | None, int
     if header_end != -1:
         return header_end, 2
     return None, 0
+
+
+def _timeout_result(
+    *,
+    name: str,
+    argv: list[str],
+    exc: subprocess.TimeoutExpired,
+) -> subprocess.CompletedProcess[str]:
+    """Return a completed-process-shaped timeout record for one proof command."""
+
+    return subprocess.CompletedProcess(
+        args=argv,
+        returncode=TIMEOUT_RETURN_CODE,
+        stdout=_coerce_timeout_stream(exc.stdout),
+        stderr=_append_timeout_message(
+            _coerce_timeout_stream(exc.stderr),
+            name=name,
+            timeout=exc.timeout,
+        ),
+    )
+
+
+def _coerce_timeout_stream(value: bytes | str | None) -> str:
+    """Return timeout-captured process output as text."""
+
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _append_timeout_message(stderr: str, *, name: str, timeout: float | None) -> str:
+    """Append a deterministic timeout marker to stderr text."""
+
+    timeout_text = "unknown" if timeout is None else f"{timeout:g}"
+    message = f"{name} timed out after {timeout_text} seconds."
+    if stderr:
+        return stderr.rstrip() + "\n" + message
+    return message
 
 
 def _run_blocked_review_probe(
@@ -732,6 +830,215 @@ def _proof_notes(repo_root: Path, commands: list[CommandRecord]) -> list[str]:
     return notes
 
 
+def public_proof_summary(result: ProofResult) -> dict[str, Any]:
+    """Return the public-safe proof summary for release evidence."""
+
+    return {
+        "schema_version": PUBLIC_PROOF_SCHEMA_VERSION,
+        "scenario": result.scenario,
+        "success": result.success,
+        "failure_reason": _safe_public_text(result.failure_reason),
+        "commands": [public_command_summary(command) for command in result.commands],
+        "setup_contracts": [
+            _setup_contract_summary(payload)
+            for payload in _json_reports_by_command(result.commands).get("setup", [])
+        ],
+        "workflow_statuses": _workflow_statuses(result.commands),
+        "current_views": public_current_view_summary(result.current_views),
+        "proof_notes": [_safe_public_text(note) for note in result.proof_notes],
+        "notes": [_safe_public_text(note) for note in result.notes],
+    }
+
+
+def public_command_summary(command: CommandRecord) -> dict[str, object]:
+    """Return command-level public proof facts without argv, cwd, or raw streams."""
+
+    return {
+        "name": command.name,
+        "returncode": command.returncode,
+    }
+
+
+def public_current_view_summary(current_views: dict[str, Any]) -> dict[str, object]:
+    """Return stable current-view facts without repo-local paths."""
+
+    current_work = _dict_value(current_views.get("current-work"))
+    current_plan = _dict_value(current_views.get("current-plan"))
+    current_blockers = _dict_value(current_views.get("current-blockers"))
+    summary: dict[str, object] = {}
+    if current_work:
+        summary["work"] = {
+            "next_ready_work_id": current_work.get("next_ready_work_id"),
+            "active_work_ids": current_work.get("active_work_ids", []),
+            "ready_work_ids": current_work.get("ready_work_ids", []),
+            "blocked_work_ids": current_work.get("blocked_work_ids", []),
+            "done_work_ids": current_work.get("done_work_ids", []),
+        }
+    if current_plan:
+        summary["plan"] = {
+            "plan_revision": current_plan.get("plan_revision"),
+            "packet_order": current_plan.get("packet_order", []),
+        }
+    if current_blockers:
+        summary["blockers"] = {
+            "blocked_count": len(current_blockers.get("blockers", []))
+            if isinstance(current_blockers.get("blockers"), list)
+            else 0,
+        }
+    return summary
+
+
+def write_json_payload(path: Path, payload: dict[str, Any]) -> None:
+    """Write a JSON payload after creating its parent directory."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def reject_raw_output_path(path: Path) -> None:
+    """Require raw transcript writes to stay under the ignored local proof directory."""
+
+    docs_proofs = (_repo_root() / "docs" / "proofs").resolve()
+    allowed_raw = (_repo_root() / ".pydex" / "proofs" / "raw").resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(docs_proofs)
+    except ValueError:
+        try:
+            resolved.relative_to(allowed_raw)
+        except ValueError:
+            message = "--raw-output must be written under .pydex/proofs/raw/."
+            raise ValueError(message) from None
+        return
+    message = "--raw-output must not be written under docs/proofs; use .pydex/proofs/raw/."
+    raise ValueError(message)
+
+
+def _json_reports_by_command(commands: list[CommandRecord]) -> dict[str, list[dict[str, Any]]]:
+    reports: dict[str, list[dict[str, Any]]] = {}
+    for command in commands:
+        payload = _json_stdout_payload(command)
+        if payload is None:
+            continue
+        reports.setdefault(command.name, []).append(payload)
+    return reports
+
+
+def _workflow_statuses(commands: list[CommandRecord]) -> dict[str, dict[str, object]]:
+    statuses: dict[str, dict[str, object]] = {}
+    for command in commands:
+        payload = _json_stdout_payload(command)
+        if payload is None:
+            continue
+        statuses[command.name] = _workflow_report_summary(payload)
+    return statuses
+
+
+def _workflow_report_summary(payload: dict[str, Any]) -> dict[str, object]:
+    summary: dict[str, object] = {}
+    for key in (
+        "status",
+        "profile",
+        "work_id",
+        "packet_status",
+        "validation_state",
+        "next_ready_work_id",
+        "toolchain_status",
+    ):
+        if key in payload:
+            summary[key] = payload[key]
+    blocked_reasons = payload.get("blocked_reasons")
+    if isinstance(blocked_reasons, list):
+        summary["blocked_reasons"] = [
+            _safe_public_text(str(item))
+            for item in cast(list[object], blocked_reasons)
+        ]
+    validation_results = payload.get("validation_results")
+    if isinstance(validation_results, list):
+        summary["validation_results"] = [
+            _validation_result_summary(cast(dict[str, Any], item))
+            for item in cast(list[object], validation_results)
+            if isinstance(item, dict)
+        ]
+    toolchain_results = payload.get("toolchain_results")
+    if isinstance(toolchain_results, list):
+        summary["toolchain_results"] = [
+            _command_result_summary(cast(dict[str, Any], item))
+            for item in cast(list[object], toolchain_results)
+            if isinstance(item, dict)
+        ]
+    return summary
+
+
+def _setup_contract_summary(payload: dict[str, Any]) -> dict[str, object]:
+    actions = payload.get("toolchain_actions")
+    blocked_reasons = payload.get("blocked_reasons")
+    return {
+        "status": payload.get("status"),
+        "toolchain_status": payload.get("toolchain_status"),
+        "uv_command_present": bool(payload.get("uv_command")),
+        "blocked_reasons": [
+            _safe_public_text(str(reason))
+            for reason in cast(list[object], blocked_reasons)
+        ]
+        if isinstance(blocked_reasons, list)
+        else [],
+        "toolchain_actions": [
+            _command_result_summary(cast(dict[str, Any], action))
+            for action in cast(list[object], actions)
+            if isinstance(action, dict)
+        ]
+        if isinstance(actions, list)
+        else [],
+    }
+
+
+def _validation_result_summary(payload: dict[str, Any]) -> dict[str, object]:
+    return {
+        "name": payload.get("name"),
+        "display": _safe_public_text(str(payload.get("display", ""))),
+        "returncode": payload.get("returncode"),
+    }
+
+
+def _command_result_summary(payload: dict[str, Any]) -> dict[str, object]:
+    return {
+        "name": payload.get("name"),
+        "display": _safe_public_text(str(payload.get("display", ""))),
+        "returncode": payload.get("returncode"),
+    }
+
+
+def _json_stdout_payload(command: CommandRecord) -> dict[str, Any] | None:
+    try:
+        payload: object = json.loads(command.stdout)
+    except json.JSONDecodeError:
+        return None
+    return cast(dict[str, Any], payload) if isinstance(payload, dict) else None
+
+
+def _dict_value(value: object) -> dict[str, Any]:
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _safe_public_text(value: str | None) -> str | None:
+    """Redact path-like local details from public proof text."""
+
+    if value is None:
+        return None
+    text = re.sub(r"[A-Za-z]:[\\/][^\"'\r\n]+", "<local-path>", value)
+    unc_pattern = (
+        r"(?<![:\\\w])" + re.escape("\\\\") + r"(?!\.\.)[^\\/\s\"']+" + r"[\\/][^\"'\r\n]+"
+    )
+    text = re.sub(unc_pattern, "<local-path>", text)
+    text = re.sub(
+        r"(?<![\w.])/(?:tmp|var|home|Users|mnt|opt)/[^\"'\r\n]+",
+        "<local-path>",
+        text,
+    )
+    return text
+
+
 def _emit_stdout(text: str) -> None:
     """Write proof output to stdout without using `print()`."""
 
@@ -758,7 +1065,13 @@ def main() -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to write the JSON proof transcript.",
+        help="Optional path to write the public-safe JSON proof summary.",
+    )
+    parser.add_argument(
+        "--raw-output",
+        type=Path,
+        default=None,
+        help="Optional ignored local path to write the full raw proof transcript.",
     )
     parser.add_argument(
         "--json",
@@ -768,9 +1081,14 @@ def main() -> int:
     args = parser.parse_args()
 
     result = _run_scenario(args.scenario, args.repo_root)
-    payload = json.dumps(asdict(result), indent=2)
+    raw_payload = asdict(result)
+    summary = public_proof_summary(result)
+    payload = json.dumps(summary, indent=2)
     if args.output is not None:
-        args.output.write_text(payload + "\n", encoding="utf-8")
+        write_json_payload(args.output, summary)
+    if args.raw_output is not None:
+        reject_raw_output_path(args.raw_output)
+        write_json_payload(args.raw_output, raw_payload)
     if args.json:
         _emit_stdout(payload)
     else:

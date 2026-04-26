@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import site
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -13,10 +11,23 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from pydex.paths import package_root
+from pydex.toolchain import (
+    UV_INSTALL_DISPLAY,
+    UV_INSTALL_TIMEOUT_SECONDS,
+    UV_VENV_REQUIRED_MESSAGE,
+    is_active_virtual_environment,
+    isolated_toolchain_environment,
+    uv_install_command,
+)
+from pydex.toolchain import (
+    resolve_uv_command_prefix as _shared_resolve_uv_command_prefix,
+)
 
 try:
     import tomllib
@@ -27,6 +38,22 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
         tomllib = None  # type: ignore[assignment]
 
 type InitializeProfile = Literal["cli", "api", "data", "ml"]
+
+_OPERATOR_DEPENDENCY_FLOORS = {
+    "click": Version("8.2.1"),
+    "packaging": Version("25.0"),
+    "pydantic": Version("2.7.0"),
+    "pydantic-settings": Version("2.11.0"),
+    "pyyaml": Version("6.0.2"),
+    "typer": Version("0.19.0"),
+}
+_PYPLEXITY_DEPENDENCY = '"pyplexity @ git+https://github.com/WolVesz/PyPlexity.git"'
+_PYPLEXITY_ARTIFACT_PATH = ".pydex/artifacts/pyplexity.json"
+_PYPLEXITY_VALIDATION_DISPLAY = (
+    "uv run pyplexity check --format text --json-out "
+    f"{_PYPLEXITY_ARTIFACT_PATH}"
+)
+VALIDATION_COMMAND_TIMEOUT_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True)
@@ -49,6 +76,8 @@ class InitializeCommand:
     name: str
     argv: tuple[str, ...]
     display: str
+    timeout_seconds: int | None = None
+    cwd: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +113,7 @@ class InitializeInspection:
     blocked_reasons: tuple[str, ...]
     validation_commands: tuple[InitializeCommand, ...]
     target_outcome: str | None = None
+    uv_command_prefix: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -189,7 +219,8 @@ class InitializeRuntimeService:
                 "No accepted intent contract is available for initialization. "
                 "Run `pydex plan draft` first."
             )
-        if _resolve_uv_command_prefix() is None:
+        uv_command_prefix = _resolve_uv_command_prefix(self.project_root)
+        if uv_command_prefix is None:
             blocked_reasons.append(
                 "uv is not installed locally. Install it or rerun apply with "
                 "--allow-toolchain-install."
@@ -219,6 +250,7 @@ class InitializeRuntimeService:
             blocked_reasons=tuple(blocked_reasons),
             validation_commands=validation_commands,
             target_outcome=context.target_outcome,
+            uv_command_prefix=uv_command_prefix,
         )
 
     def apply(
@@ -290,7 +322,7 @@ class InitializeRuntimeService:
                 blocked_reasons=tuple(_dedupe_strings(blocked_reasons)),
             )
 
-        uv_command_prefix = _resolve_uv_command_prefix()
+        uv_command_prefix = inspection.uv_command_prefix
         if allow_toolchain_install or uv_command_prefix is None:
             (
                 prerequisite_results,
@@ -410,13 +442,15 @@ def _apply_scaffold(*, project_root: Path, inspection: InitializeInspection) -> 
     module_name = inspection.module_name
     package_dir = _package_dir_for_module(project_root, module_name)
     pydantic_heavy = inspection.pydantic_heavy
+    pyproject_path = project_root / "pyproject.toml"
+    pyproject_exists = pyproject_path.exists()
+    pyplexity_preset = "brownfield" if pyproject_exists else "balanced"
 
     if _ensure_text_file(project_root / ".python-version", python_version + "\n"):
         created_files.append(project_root / ".python-version")
     else:
         preserved_files.append(project_root / ".python-version")
 
-    pyproject_path = project_root / "pyproject.toml"
     if _ensure_text_file(
         pyproject_path,
         _build_pyproject(
@@ -424,6 +458,7 @@ def _apply_scaffold(*, project_root: Path, inspection: InitializeInspection) -> 
             package_dir=package_dir,
             python_version=python_version,
             pydantic_heavy=pydantic_heavy,
+            pyplexity_preset=pyplexity_preset,
         ),
     ):
         created_files.append(pyproject_path)
@@ -466,6 +501,8 @@ def _apply_scaffold(*, project_root: Path, inspection: InitializeInspection) -> 
             _pytest_block(package_dir),
         ):
             changed = True
+        if _ensure_pyplexity_config(pyproject_path, pyplexity_preset):
+            changed = True
         if _ensure_pytest_coverage_addopts(pyproject_path, package_dir):
             changed = True
         if pydantic_heavy and _append_block_if_missing(
@@ -503,8 +540,11 @@ def _apply_scaffold(*, project_root: Path, inspection: InitializeInspection) -> 
         gitignore_path,
         [
             ".venv/",
+            ".codex/",
+            ".codex-memory/",
             "__pycache__/",
             ".pytest_cache/",
+            ".cache/",
             ".ruff_cache/",
             ".mypy_cache/",
             ".pyrightcache/",
@@ -573,16 +613,12 @@ def _bootstrap_toolchain(
     blocked_reasons: list[str] = []
     should_sync_dependencies = dependency_sync_requested
     if uv_command_prefix is None and allow_toolchain_install:
-        install_uv = InitializeCommand(
-            name="install_uv",
-            argv=(sys.executable, "-m", "pip", "install", "--user", "uv"),
-            display="python -m pip install --user uv",
+        install_result, uv_command_prefix, uv_blockers = _install_uv_in_active_environment(
+            project_root,
         )
-        install_result = _run_command(project_root, install_uv)
-        results.append(install_result)
-        uv_command_prefix = _resolve_uv_command_prefix()
-        if install_result.returncode != 0 or uv_command_prefix is None:
-            blocked_reasons.append("Unable to install uv automatically.")
+        if install_result is not None:
+            results.append(install_result)
+        blocked_reasons.extend(uv_blockers)
 
     if uv_command_prefix is None:
         blocked_reasons.append(
@@ -595,6 +631,7 @@ def _bootstrap_toolchain(
             name="install_python",
             argv=(*uv_command_prefix, "python", "install", inspection.python_version),
             display=f"uv python install {inspection.python_version}",
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         )
         install_python_result = _run_command(project_root, install_python)
         results.append(install_python_result)
@@ -609,6 +646,7 @@ def _bootstrap_toolchain(
         name="create_venv",
         argv=(*uv_command_prefix, "venv", "--python", inspection.python_version, ".venv"),
         display=f"uv venv --python {inspection.python_version} .venv",
+        timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
     )
     if existing_venv.exists():
         if not _is_valid_local_venv(existing_venv):
@@ -629,6 +667,15 @@ def _bootstrap_toolchain(
                 )
             )
         else:
+            if _active_interpreter_is_project_venv(project_root):
+                blocked_reasons.append(
+                    "The active PyDex interpreter is running from this repo's `.venv`, "
+                    f"but initialize selected Python {inspection.python_version} and the "
+                    "existing `.venv` uses a different version. Recreate `.venv` with the "
+                    "selected Python version, reinstall PyDex there, then rerun initialize; "
+                    "PyDex will not clear the environment currently running it."
+                )
+                return tuple(results), tuple(_dedupe_strings(blocked_reasons))
             recreate_command = InitializeCommand(
                 name="create_venv",
                 argv=(
@@ -640,6 +687,7 @@ def _bootstrap_toolchain(
                     ".venv",
                 ),
                 display=f"uv venv --clear --python {inspection.python_version} .venv",
+                timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
             )
             venv_result = _run_command(project_root, recreate_command)
             results.append(venv_result)
@@ -656,15 +704,22 @@ def _bootstrap_toolchain(
         should_sync_dependencies = True
 
     if (project_root / "pyproject.toml").exists() and should_sync_dependencies:
-        sync_argv = (*uv_command_prefix, "sync")
-        sync_display = "uv sync"
-        if _should_skip_project_install_on_sync(project_root):
-            sync_argv = (*uv_command_prefix, "sync", "--no-install-project")
-            sync_display = "uv sync --no-install-project"
+        dependency_conflicts = _operator_dependency_conflicts(project_root)
+        if dependency_conflicts:
+            blocked_reasons.append(
+                "The project dependency constraints conflict with PyDex's operator "
+                "runtime in the shared `.venv`: "
+                + "; ".join(dependency_conflicts)
+                + ". Loosen those constraints or run PyDex from a separate operator "
+                "environment before syncing project dependencies."
+            )
+            return tuple(results), tuple(_dedupe_strings(blocked_reasons))
+        sync_args = _sync_arguments(project_root)
         sync_command = InitializeCommand(
             name="sync_dependencies",
-            argv=sync_argv,
-            display=sync_display,
+            argv=(*uv_command_prefix, *sync_args),
+            display="uv " + " ".join(sync_args),
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         )
         sync_result = _run_command(project_root, sync_command)
         results.append(sync_result)
@@ -676,15 +731,26 @@ def _bootstrap_toolchain(
 
 def _run_command(project_root: Path, command: InitializeCommand) -> CommandExecution:
     environment = _command_environment(project_root, command)
-    completed = subprocess.run(
-        command.argv,
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        check=False,
-        shell=False,
-        env=environment,
-    )
+    try:
+        completed = subprocess.run(
+            command.argv,
+            cwd=command.cwd or project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            env=environment,
+            timeout=command.timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=-9,
+            stdout=_command_output_text(exc.stdout),
+            stderr=f"Timed out after {command.timeout_seconds} seconds.",
+        )
     return CommandExecution(
         name=command.name,
         argv=command.argv,
@@ -695,7 +761,17 @@ def _run_command(project_root: Path, command: InitializeCommand) -> CommandExecu
     )
 
 
+def _command_output_text(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")[-4000:]
+    return value[-4000:]
+
+
 def _command_environment(project_root: Path, command: InitializeCommand) -> dict[str, str]:
+    if command.name == "install_uv":
+        return isolated_toolchain_environment()
     environment = os.environ.copy()
     if command.name != "tests" or not any(
         argument.startswith("--cov") for argument in command.argv
@@ -969,16 +1045,12 @@ def _prepare_toolchain_prerequisites(
     blocked_reasons: list[str] = []
     resolved_uv = uv_command_prefix
     if resolved_uv is None and allow_toolchain_install:
-        install_uv = InitializeCommand(
-            name="install_uv",
-            argv=(sys.executable, "-m", "pip", "install", "--user", "uv"),
-            display="python -m pip install --user uv",
+        install_result, resolved_uv, uv_blockers = _install_uv_in_active_environment(
+            project_root,
         )
-        install_result = _run_command(project_root, install_uv)
-        results.append(install_result)
-        resolved_uv = _resolve_uv_command_prefix()
-        if install_result.returncode != 0 or resolved_uv is None:
-            blocked_reasons.append("Unable to install uv automatically.")
+        if install_result is not None:
+            results.append(install_result)
+        blocked_reasons.extend(uv_blockers)
 
     if resolved_uv is None:
         blocked_reasons.append(
@@ -991,6 +1063,7 @@ def _prepare_toolchain_prerequisites(
             name="install_python",
             argv=(*resolved_uv, "python", "install", inspection.python_version),
             display=f"uv python install {inspection.python_version}",
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         )
         install_python_result = _run_command(project_root, install_python)
         results.append(install_python_result)
@@ -1052,21 +1125,40 @@ def _build_validation_commands(
                 f"uv run pytest --cov={coverage_target} "
                 "--cov-report=term-missing --cov-fail-under=95"
             ),
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         ),
         InitializeCommand(
             name="lint",
             argv=("uv", "run", "ruff", "check", "."),
             display="uv run ruff check .",
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         ),
         InitializeCommand(
             name="typecheck",
             argv=("uv", "run", "pyright"),
             display="uv run pyright",
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         ),
         InitializeCommand(
             name="dependency_audit",
             argv=("uv", "run", "pip-audit", "."),
             display="uv run pip-audit .",
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
+        ),
+        InitializeCommand(
+            name="quality_gate",
+            argv=(
+                "uv",
+                "run",
+                "pyplexity",
+                "check",
+                "--format",
+                "text",
+                "--json-out",
+                _PYPLEXITY_ARTIFACT_PATH,
+            ),
+            display=_PYPLEXITY_VALIDATION_DISPLAY,
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         ),
     ]
     if pydantic_heavy:
@@ -1075,6 +1167,7 @@ def _build_validation_commands(
                 name="mypy",
                 argv=("uv", "run", "mypy", package_dir.as_posix()),
                 display=f"uv run mypy {package_dir.as_posix()}",
+                timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
             )
         )
     commands.append(
@@ -1082,6 +1175,7 @@ def _build_validation_commands(
             name="package_import",
             argv=("uv", "run", "python", "-c", f"import {module_name}"),
             display=f'uv run python -c "import {module_name}"',
+            timeout_seconds=VALIDATION_COMMAND_TIMEOUT_SECONDS,
         )
     )
     return tuple(commands)
@@ -1113,28 +1207,121 @@ def _package_dir_for_module(project_root: Path, module_name: str) -> Path:
     return Path("src") / module_name
 
 
-def _resolve_uv_command_prefix() -> tuple[str, ...] | None:
-    uv_path = shutil.which("uv")
-    if uv_path:
-        return (uv_path,)
+def _install_uv_in_active_environment(
+    project_root: Path,
+) -> tuple[CommandExecution | None, tuple[str, ...] | None, list[str]]:
+    """Install uv into the active venv for initialize's optional toolchain prep."""
 
-    scripts_dir = Path(site.getuserbase()) / ("Scripts" if os.name == "nt" else "bin")
-    executable_names = ("uv.exe", "uv") if os.name == "nt" else ("uv",)
-    for executable_name in executable_names:
-        candidate = scripts_dir / executable_name
-        if candidate.exists():
-            return (str(candidate.resolve()),)
-    if os.name == "nt":
-        py_launcher = shutil.which("py")
-        if py_launcher:
-            version = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return (py_launcher, f"-{version}", "-m", "uv")
-    return None
+    if not is_active_virtual_environment():
+        return None, None, [UV_VENV_REQUIRED_MESSAGE]
+    install_uv = InitializeCommand(
+        name="install_uv",
+        argv=uv_install_command(),
+        display=UV_INSTALL_DISPLAY,
+        timeout_seconds=UV_INSTALL_TIMEOUT_SECONDS,
+        cwd=Path(sys.executable).resolve().parent,
+    )
+    install_result = _run_command(project_root, install_uv)
+    resolved_uv = _resolve_uv_command_prefix(project_root)
+    if install_result.returncode == 0 and resolved_uv is not None:
+        return install_result, resolved_uv, []
+    return install_result, resolved_uv, ["Unable to install uv automatically."]
+
+
+def _resolve_uv_command_prefix(project_root: Path | None = None) -> tuple[str, ...] | None:
+    return _shared_resolve_uv_command_prefix(untrusted_root=project_root)
+
+
+def _sync_arguments(project_root: Path) -> tuple[str, ...]:
+    """Build `uv sync` arguments while preserving the active PyDex operator venv."""
+
+    args = ["sync"]
+    if _should_skip_project_install_on_sync(project_root):
+        args.append("--no-install-project")
+    if _active_interpreter_is_project_venv(project_root):
+        args.append("--inexact")
+    return tuple(args)
+
+
+def _active_interpreter_is_project_venv(project_root: Path) -> bool:
+    project_venv = project_root / ".venv"
+    active_paths = (Path(sys.executable), Path(sys.prefix))
+    return any(_path_is_within(active_path, project_venv) for active_path in active_paths)
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    """Return whether ``path`` is under ``root`` without losing venv symlink identity."""
+
+    raw_path = path.absolute()
+    raw_root = root.absolute()
+    try:
+        raw_path.relative_to(raw_root)
+    except ValueError:
+        pass
+    else:
+        return True
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _operator_dependency_conflicts(project_root: Path) -> tuple[str, ...]:
+    if not _active_interpreter_is_project_venv(project_root):
+        return ()
+    pyproject_data, pyproject_error = _load_pyproject_data(project_root / "pyproject.toml")
+    if pyproject_error is not None:
+        return ()
+    conflicts: list[str] = []
+    for dependency in _collect_python_dependencies(pyproject_data):
+        try:
+            requirement = Requirement(dependency)
+        except InvalidRequirement:
+            continue
+        package_name = canonicalize_name(requirement.name)
+        minimum = _OPERATOR_DEPENDENCY_FLOORS.get(package_name)
+        if minimum is None:
+            continue
+        if _requirement_conflicts_with_floor(requirement, minimum):
+            conflicts.append(
+                f"{requirement.name}{requirement.specifier} conflicts with >={minimum}"
+            )
+    return tuple(conflicts)
+
+
+def _requirement_conflicts_with_floor(requirement: Requirement, minimum: Version) -> bool:
+    for specifier in requirement.specifier:
+        operator = specifier.operator
+        version_text = specifier.version
+        if version_text.endswith(".*"):
+            if operator == "==" and minimum not in SpecifierSet(str(specifier)):
+                return True
+            continue
+        try:
+            version = Version(version_text)
+        except InvalidVersion:
+            continue
+        if operator == "<" and version <= minimum:
+            return True
+        if operator == "<=" and version < minimum:
+            return True
+        if operator == "==" and version < minimum:
+            return True
+        if operator == "~=" and minimum not in SpecifierSet(str(specifier)):
+            return True
+    return False
 
 
 def _should_skip_project_install_on_sync(project_root: Path) -> bool:
     runtime_package_root = package_root().resolve()
     resolved_project_root = project_root.resolve()
+    try:
+        runtime_package_root.relative_to((resolved_project_root / ".venv").resolve())
+    except ValueError:
+        pass
+    else:
+        return False
     try:
         runtime_package_root.relative_to(resolved_project_root)
     except ValueError:
@@ -1152,6 +1339,8 @@ def _materialize_uv_command(
         name=command.name,
         argv=(*uv_command_prefix, *command.argv[1:]),
         display=command.display,
+        timeout_seconds=command.timeout_seconds,
+        cwd=command.cwd,
     )
 
 
@@ -1208,6 +1397,45 @@ def _append_block_if_missing(path: Path, marker: str, block: str) -> bool:
         content += "\n"
     path.write_text(content + "\n" + block.strip() + "\n", encoding="utf-8")
     return True
+
+
+def _ensure_pyplexity_config(path: Path, preset: str) -> bool:
+    """Ensure PyPlexity's parent and gate tables both exist in a pyproject file."""
+
+    if not path.exists():
+        return False
+    content = path.read_text(encoding="utf-8")
+    changed = False
+    if not _has_toml_section(content, "tool.pyplexity"):
+        content = _insert_or_append_toml_block(
+            content,
+            _pyplexity_parent_block(preset),
+            before_header="tool.pyplexity.gate",
+        )
+        changed = True
+    if not _has_toml_section(content, "tool.pyplexity.gate"):
+        content = _append_toml_block(content, _pyplexity_gate_block())
+        changed = True
+    if changed:
+        path.write_text(content, encoding="utf-8")
+    return changed
+
+
+def _has_toml_section(content: str, header: str) -> bool:
+    return re.search(rf"(?m)^\[{re.escape(header)}\]\s*$", content) is not None
+
+
+def _append_toml_block(content: str, block: str) -> str:
+    return content.rstrip() + "\n\n" + block.strip() + "\n"
+
+
+def _insert_or_append_toml_block(content: str, block: str, *, before_header: str) -> str:
+    marker = re.search(rf"(?m)^\[{re.escape(before_header)}\]\s*$", content)
+    if marker is None:
+        return _append_toml_block(content, block)
+    prefix = content[: marker.start()].rstrip()
+    suffix = content[marker.start() :].lstrip("\r\n")
+    return prefix + "\n\n" + block.strip() + "\n\n" + suffix
 
 
 def _find_toml_section_bounds(content: str, header: str) -> tuple[int, int] | None:
@@ -1345,6 +1573,7 @@ def _required_dev_packages(pydantic_heavy: bool) -> list[str]:
         '"ruff>=0.11.13"',
         '"pyright>=1.1.405"',
         '"pip-audit>=2.9.0"',
+        _PYPLEXITY_DEPENDENCY,
     ]
     if pydantic_heavy:
         packages.append('"mypy>=1.11.0"')
@@ -1447,6 +1676,7 @@ def _build_pyproject(
     package_dir: Path,
     python_version: str,
     pydantic_heavy: bool,
+    pyplexity_preset: str = "balanced",
 ) -> str:
     content = (
         _build_system_block()
@@ -1462,6 +1692,8 @@ def _build_pyproject(
         + _pyright_block(python_version, package_dir)
         + "\n\n"
         + _pytest_block(package_dir)
+        + "\n\n"
+        + _pyplexity_block(pyplexity_preset)
         + "\n\n"
         + _wheel_packages_block(package_dir)
     )
@@ -1548,6 +1780,49 @@ def _pytest_block(package_dir: Path) -> str:
     )
 
 
+def _pyplexity_block(preset: str) -> str:
+    return _pyplexity_parent_block(preset) + "\n" + _pyplexity_gate_block()
+
+
+def _pyplexity_parent_block(preset: str) -> str:
+    return (
+        "[tool.pyplexity]\n"
+        f'preset = "{preset}"\n'
+        f'json_out = "{_PYPLEXITY_ARTIFACT_PATH}"\n'
+        "exclude = [\n"
+        '  ".pydex/**",\n'
+        '  ".codex/**",\n'
+        '  ".codex-memory/**",\n'
+        '  ".venv/**",\n'
+        '  "build/**",\n'
+        '  "dist/**",\n'
+        '  ".cache/**",\n'
+        '  ".pytest_cache/**",\n'
+        '  ".mypy_cache/**",\n'
+        '  ".ruff_cache/**",\n'
+        '  ".pyrightcache/**",\n'
+        '  "__pycache__/**",\n'
+        '  "**/__pycache__/**",\n'
+        '  "htmlcov/**",\n'
+        '  "site/**",\n'
+        '  "vendor/**",\n'
+        '  "generated/**",\n'
+        '  "docs/proofs/**",\n'
+        "]\n"
+        "overrides = [\n"
+        '  { match = "tests/*.py", changed_file_min = 65.0 },\n'
+        '  { match = "tests/**/*.py", changed_file_min = 65.0 },\n'
+        "]\n"
+    )
+
+
+def _pyplexity_gate_block() -> str:
+    return (
+        "[tool.pyplexity.gate]\n"
+        "kpi_minimums = { maintainability = 60.0 }\n"
+    )
+
+
 def _mypy_block(python_version: str) -> str:
     return (
         "[tool.mypy]\n"
@@ -1570,6 +1845,7 @@ def _build_readme(*, project_name: str, package_dir: Path, target_outcome: str) 
         "uv run pyright\n"
         "uv run ruff check .\n"
         "uv run pip-audit .\n"
+        f"{_PYPLEXITY_VALIDATION_DISPLAY}\n"
         "```\n"
     )
 
@@ -1587,7 +1863,7 @@ def _build_agents_md(pydantic_heavy: bool) -> str:
         "- Use `uv` with a repo-local `.venv/`.\n"
         "- Prefer Typer for CLIs and FastAPI for APIs.\n"
         "- Keep runtime config in `config/*.yaml` and tool config in `pyproject.toml`.\n"
-        "- Use Pyright, pytest coverage, Ruff, and `pip-audit` in the local harness.\n"
+        "- Use Pyright, pytest coverage, Ruff, `pip-audit`, and PyPlexity in the local harness.\n"
         "- Prefer `pydantic.BaseModel` at system boundaries, `dataclass` for "
         "simple internal domain objects, and plain `dict` only for "
         "short-lived transport or SQL parameter maps.\n"
@@ -1685,6 +1961,7 @@ def _build_smoke_test(module_name: str) -> str:
         '    assert "ruff" in tool\n'
         '    assert "pyright" in tool\n'
         '    assert "pytest" in tool\n\n'
+        '    assert "pyplexity" in tool\n\n'
         "def test_runtime_config_files_exist() -> None:\n"
         '    """Require the shared logging and operator config files."""\n'
         '    assert (PROJECT_ROOT / "config" / "logging.yaml").exists()\n'

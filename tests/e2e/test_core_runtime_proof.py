@@ -5,10 +5,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
+from scripts.run_core_runtime_proof import _safe_public_text
+
+PROOF_TEST_TIMEOUT_SECONDS = 30 * 60
 
 
 def _repo_root() -> Path:
@@ -21,6 +26,7 @@ def _repo_python() -> Path:
 
 def _run_proof_scenario(tmp_path: Path, scenario: str) -> subprocess.CompletedProcess[str]:
     output_path = tmp_path / f"{scenario}.json"
+    raw_output_path = _raw_output_path(tmp_path, scenario)
     return subprocess.run(
         [
             str(_repo_python()),
@@ -29,6 +35,8 @@ def _run_proof_scenario(tmp_path: Path, scenario: str) -> subprocess.CompletedPr
             scenario,
             "--output",
             str(output_path),
+            "--raw-output",
+            str(raw_output_path),
             "--json",
         ],
         cwd=_repo_root(),
@@ -37,7 +45,30 @@ def _run_proof_scenario(tmp_path: Path, scenario: str) -> subprocess.CompletedPr
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=PROOF_TEST_TIMEOUT_SECONDS,
     )
+
+
+def _raw_output_path(tmp_path: Path, scenario: str) -> Path:
+    """Return an ignored local raw proof path accepted by the proof runner."""
+
+    return (
+        _repo_root()
+        / ".pydex"
+        / "proofs"
+        / "raw"
+        / f"test-{scenario}-{tmp_path.name}-{uuid.uuid4().hex}.json"
+    )
+
+
+def _latest_raw_output_path(scenario: str) -> Path:
+    raw_root = _repo_root() / ".pydex" / "proofs" / "raw"
+    matches = sorted(
+        raw_root.glob(f"test-{scenario}-*.json"),
+        key=lambda path: path.stat().st_mtime,
+    )
+    assert matches
+    return matches[-1]
 
 
 def _command_by_name(payload: dict[str, object], name: str) -> dict[str, object]:
@@ -63,11 +94,47 @@ def _json_stdout(entry: dict[str, object]) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(cast(str, entry["stdout"])))
 
 
+def test_public_text_sanitizer_redacts_generic_local_paths() -> None:
+    """Public proof summaries should not depend on one local username or path style."""
+
+    backslash = "\\"
+    samples = (
+        "path=" + "C:" + "/Users/" + "Alice" + "/Work/PyDex/proof.json",
+        "path="
+        + "D:"
+        + backslash
+        + "Workspaces"
+        + backslash
+        + "PyDex Proofs"
+        + backslash
+        + "proof.json",
+        "path="
+        + backslash
+        + backslash
+        + "fileserver"
+        + backslash
+        + "share"
+        + backslash
+        + "PyDex Proofs"
+        + backslash
+        + "proof.json",
+        "path=/home/" + "alice" + "/work/pydex/proof.json",
+    )
+
+    for sample in samples:
+        sanitized = _safe_public_text(sample)
+        assert sanitized is not None
+        assert "<local-path>" in sanitized
+        assert "Alice" not in sanitized
+        assert "alice" not in sanitized
+
+
 def _core_proof_summary(payload: dict[str, Any]) -> dict[str, Any]:
     """Return the stable portions of a core proof payload."""
 
-    current_work = cast(dict[str, Any], payload["current_views"].get("current-work", {}))
+    current_work = cast(dict[str, Any], payload["current_views"].get("work", {}))
     return {
+        "schema_version": payload["schema_version"],
         "scenario": payload["scenario"],
         "success": payload["success"],
         "failure_reason": payload["failure_reason"],
@@ -101,6 +168,50 @@ def test_consumer_command_env_scrubs_pydex_and_virtualenv_overrides(
     assert "PYDEX_USER_SCOPE_ENABLED" not in env
 
 
+def test_proof_runner_records_timed_out_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proof command helpers should turn child timeouts into command records."""
+
+    from scripts import run_core_runtime_proof as proof
+
+    def fake_run(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert kwargs["timeout"] == proof.COMMAND_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired(
+            cmd=["slow-tool"],
+            timeout=1,
+            output="partial stdout",
+            stderr="partial stderr",
+        )
+
+    monkeypatch.setattr(proof.subprocess, "run", fake_run)
+    commands: list[proof.CommandRecord] = []
+
+    result = proof._run_command(
+        "slow_step",
+        ["slow-tool"],
+        cwd=_repo_root(),
+        commands=commands,
+    )
+
+    assert result.returncode == proof.TIMEOUT_RETURN_CODE
+    assert result.stdout == "partial stdout"
+    assert "slow_step timed out after 1 seconds." in result.stderr
+    assert commands[0].returncode == proof.TIMEOUT_RETURN_CODE
+
+
+def test_raw_output_path_must_use_ignored_local_proof_root(tmp_path: Path) -> None:
+    """Raw proof transcripts should not be written to arbitrary public paths."""
+
+    from scripts.run_core_runtime_proof import reject_raw_output_path
+
+    reject_raw_output_path(_repo_root() / ".pydex" / "proofs" / "raw" / "ok.json")
+    with pytest.raises(ValueError, match=r"under \.pydex/proofs/raw"):
+        reject_raw_output_path(tmp_path / "raw.json")
+    with pytest.raises(ValueError, match="docs/proofs"):
+        reject_raw_output_path(_repo_root() / "docs" / "proofs" / "raw.json")
+
+
 def test_core_runtime_proof_surfaces_blocked_review_state(tmp_path: Path) -> None:
     """A real consumer repo should expose blocked review state before review is ready."""
 
@@ -108,17 +219,21 @@ def test_core_runtime_proof_surfaces_blocked_review_state(tmp_path: Path) -> Non
 
     assert result.returncode == 0, result.stdout + result.stderr
     payload = cast(dict[str, Any], json.loads(result.stdout))
+    raw_payload = cast(
+        dict[str, Any],
+        json.loads(_latest_raw_output_path("blocked-review").read_text(encoding="utf-8")),
+    )
     assert payload["success"] is True
     blocked_steps = [
         entry
-        for entry in cast(list[dict[str, object]], payload["commands"])
+        for entry in cast(list[dict[str, object]], raw_payload["commands"])
         if entry["name"] == "review_inspect_before_develop"
     ]
     assert blocked_steps
     assert blocked_steps[0]["returncode"] != 0
     assert not any(
         "VIRTUAL_ENV=" in cast(str, entry["stderr"])
-        for entry in cast(list[dict[str, object]], payload["commands"])
+        for entry in cast(list[dict[str, object]], raw_payload["commands"])
     )
     committed = cast(
         dict[str, Any],
@@ -138,6 +253,10 @@ def test_core_runtime_proof_passes_full_cli_workflow(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     payload = cast(dict[str, Any], json.loads(result.stdout))
+    raw_payload = cast(
+        dict[str, Any],
+        json.loads(_latest_raw_output_path("full-cli").read_text(encoding="utf-8")),
+    )
     assert payload["success"] is True
     command_names = [
         cast(str, entry["name"])
@@ -170,17 +289,23 @@ def test_core_runtime_proof_passes_full_cli_workflow(tmp_path: Path) -> None:
         "mcp_probe_memory_state",
         "mcp_probe_repo_intel",
     ]
-    operator_launcher = Path(payload["repo_root"]) / ".pydex" / "operator" / "Scripts" / "pydex.exe"
+    operator_launcher = (
+        Path(cast(str, raw_payload["repo_root"]))
+        / ".pydex"
+        / "operator"
+        / "Scripts"
+        / "pydex.exe"
+    )
     for name in ("setup", "plan_draft", "initialize_inspect", "initialize_apply"):
-        entry = _command_by_name(payload, name)
+        entry = _command_by_name(raw_payload, name)
         assert cast(list[str], entry["argv"])[0] == str(operator_launcher)
-    review_root = Path(payload["repo_root"]) / ".pydex" / "review"
+    review_root = Path(cast(str, raw_payload["repo_root"])) / ".pydex" / "review"
     assert (review_root / "current-review.json").exists()
     assert (review_root / "latest-pass.json").exists()
     assert (review_root / "latest-release-pass.json").exists()
     assert (review_root / "pass-history.jsonl").exists()
-    review_prepare = _command_by_name(payload, "review_prepare")
-    review_run = _command_by_name(payload, "review_run")
+    review_prepare = _command_by_name(raw_payload, "review_prepare")
+    review_run = _command_by_name(raw_payload, "review_run")
     review_prepare_payload = _json_stdout(review_prepare)
     review_payload = _json_stdout(review_run)
     assert review_prepare_payload["scope_statement"].startswith(
@@ -193,9 +318,9 @@ def test_core_runtime_proof_passes_full_cli_workflow(tmp_path: Path) -> None:
     assert payload["proof_notes"]
     assert not any(
         "VIRTUAL_ENV=" in cast(str, entry["stderr"])
-        for entry in cast(list[dict[str, object]], payload["commands"])
+        for entry in cast(list[dict[str, object]], raw_payload["commands"])
     )
-    current_views = cast(dict[str, dict[str, object]], payload["current_views"])
+    current_views = cast(dict[str, dict[str, object]], raw_payload["current_views"])
     current_work = current_views["current-work"]
     assert current_work["next_ready_work_id"] is None
     assert current_work["blocked_work_ids"] == []

@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from pydex.toolchain import UVBootstrapReport
+
 
 @pytest.fixture()
 def project_repo(tmp_path: Path) -> Path:
@@ -19,6 +21,30 @@ def project_repo(tmp_path: Path) -> Path:
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "logging.yaml").write_text("version: 1\n", encoding="utf-8")
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def ready_setup_toolchain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep setup command tests focused on runtime-state behavior by default."""
+
+    def fake_bootstrap(
+        *,
+        cwd: Path | None = None,
+        untrusted_root: Path | None = None,
+    ) -> UVBootstrapReport:
+        del cwd
+        del untrusted_root
+        return UVBootstrapReport(
+            status="ready",
+            uv_command=("uv",),
+            actions=(),
+            blocked_reasons=(),
+        )
+
+    monkeypatch.setattr(
+        "pydex.cli.runtime.bootstrap_uv_in_active_environment",
+        fake_bootstrap,
+    )
 
 
 def write_codex_memory_fixture(

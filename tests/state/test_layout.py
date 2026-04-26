@@ -4,8 +4,34 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from pydex.state import RuntimeStateService
 from pydex.state.layout import CANONICAL_LEDGER_FILES, CURRENT_VIEW_FILES
+
+
+def _isolate_unmarked_target_root(
+    monkeypatch: pytest.MonkeyPatch,
+    target_root: Path,
+) -> None:
+    """Ignore parent repo markers so a tmp child can model a raw external checkout."""
+
+    resolved_target = target_root.resolve()
+
+    def looks_like_project_root(candidate: Path) -> bool:
+        return candidate.resolve() == resolved_target and (
+            (candidate / "pyproject.toml").is_file()
+            or (candidate / ".pydex" / "state").is_dir()
+        )
+
+    def looks_like_uninitialized_project_root(candidate: Path) -> bool:
+        return candidate.resolve() == resolved_target and (candidate / ".git").exists()
+
+    monkeypatch.setattr("pydex.paths._looks_like_project_root", looks_like_project_root)
+    monkeypatch.setattr(
+        "pydex.paths._looks_like_uninitialized_project_root",
+        looks_like_uninitialized_project_root,
+    )
 
 
 def test_ensure_layout_creates_runtime_directories(tmp_path: Path) -> None:
@@ -24,6 +50,22 @@ def test_ensure_layout_creates_runtime_directories(tmp_path: Path) -> None:
         assert layout.ledger_path(ledger_name).exists()
     for filename in CURRENT_VIEW_FILES.values():
         assert not (layout.current_root / filename).exists()
+
+
+def test_ensure_layout_can_bootstrap_uninitialized_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setup should be able to create runtime state before pyproject exists."""
+
+    _isolate_unmarked_target_root(monkeypatch, tmp_path)
+    service = RuntimeStateService(tmp_path, allow_uninitialized=True)
+    layout = service.ensure_layout()
+
+    assert layout.project_root == tmp_path
+    assert layout.runtime_root == tmp_path / ".pydex"
+    assert layout.state_root.is_dir()
+    assert not (tmp_path / "pyproject.toml").exists()
 
 
 def test_runtime_layout_uses_shared_root_pointer_when_present(tmp_path: Path) -> None:

@@ -5,10 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import shlex
-import shutil
-import site
 import subprocess
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +32,7 @@ from pydex.state.ledger import (
 )
 from pydex.state.replay import materialize_current_packets
 from pydex.state.service import RuntimeStateService
+from pydex.toolchain import resolve_uv_command_prefix as _shared_resolve_uv_command_prefix
 from pydex.workflows.develop.models import (
     DevelopActionReport,
     DevelopCommandReport,
@@ -49,8 +47,10 @@ _GIT_STATUS_UNAVAILABLE_NOTE = (
     "Git status is unavailable, so PyDex cannot enforce packet write boundaries safely."
 )
 _SYSTEM_IGNORED_PATTERNS = (
+    ".codex/**",
     ".codex-memory/**",
     ".pydex/**",
+    ".cache/**",
     ".pytest_cache/**",
     ".mypy_cache/**",
     ".ruff_cache/**",
@@ -60,6 +60,8 @@ _SYSTEM_IGNORED_PATTERNS = (
     ".coverage.*",
     "htmlcov/**",
 )
+_VALIDATION_COMMAND_TIMEOUT_SECONDS = 30 * 60
+_VALIDATION_OUTPUT_LIMIT = 4000
 
 
 @dataclass(frozen=True)
@@ -262,7 +264,7 @@ class DevelopWorkflowService:
             validation_state="failed" if blocked_reasons else "passed",
             next_ready_work_id=context.snapshot.work.next_ready_work_id,
             blocked_reasons=blocked_reasons,
-            notes=list(context.notes),
+            notes=[*context.notes, *_quality_gate_notes(results)],
             validation_results=[_command_report(result) for result in results],
         )
 
@@ -363,7 +365,7 @@ class DevelopWorkflowService:
                 validation_state="failed",
                 next_ready_work_id=snapshot.work.next_ready_work_id,
                 blocked_reasons=blocked_reasons,
-                notes=notes,
+                notes=[*notes, *_quality_gate_notes(results)],
                 validation_results=[_command_report(result) for result in results],
             )
 
@@ -410,7 +412,7 @@ class DevelopWorkflowService:
             summary=summary,
             validation_state="passed",
             next_ready_work_id=snapshot.work.next_ready_work_id,
-            notes=notes,
+            notes=[*notes, *_quality_gate_notes(results)],
             done_evidence=evidence,
             validation_results=[_command_report(result) for result in results],
         )
@@ -859,7 +861,7 @@ class DevelopWorkflowService:
 
         results: list[ValidationExecution] = []
         blocked_reasons: list[str] = []
-        uv_command_prefix = _resolve_uv_command_prefix()
+        uv_command_prefix = _resolve_uv_command_prefix(self.runtime.layout.project_root)
         for index, display in enumerate(packet.validation_commands, start=1):
             argv = _materialize_validation_command(
                 _split_command(display),
@@ -875,7 +877,20 @@ class DevelopWorkflowService:
                     text=True,
                     check=False,
                     shell=False,
+                    timeout=_VALIDATION_COMMAND_TIMEOUT_SECONDS,
                 )
+            except subprocess.TimeoutExpired as exc:
+                result = ValidationExecution(
+                    name=_validation_name(argv, index),
+                    display=display,
+                    argv=argv,
+                    returncode=-9,
+                    stdout=_command_output_text(exc.stdout),
+                    stderr=f"Timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds.",
+                )
+                results.append(result)
+                blocked_reasons.append(_validation_failure_reason(result, display))
+                break
             except OSError as exc:
                 blocked_reasons.append(
                     f"Could not start validation command `{display}`: {exc}"
@@ -886,14 +901,12 @@ class DevelopWorkflowService:
                 display=display,
                 argv=argv,
                 returncode=completed.returncode,
-                stdout=completed.stdout,
-                stderr=completed.stderr,
+                stdout=completed.stdout[-_VALIDATION_OUTPUT_LIMIT:],
+                stderr=completed.stderr[-_VALIDATION_OUTPUT_LIMIT:],
             )
             results.append(result)
             if completed.returncode != 0:
-                blocked_reasons.append(
-                    f"{result.name} failed with exit code {completed.returncode}: {display}"
-                )
+                blocked_reasons.append(_validation_failure_reason(result, display))
                 break
         return results, blocked_reasons
 
@@ -993,6 +1006,14 @@ def _command_report(result: ValidationExecution) -> DevelopCommandReport:
     )
 
 
+def _quality_gate_notes(results: Sequence[ValidationExecution]) -> list[str]:
+    """Return artifact notes for PyPlexity validation when it ran."""
+
+    if any(result.name == "quality_gate" for result in results):
+        return ["PyPlexity JSON artifact: .pydex/artifacts/pyplexity.json"]
+    return []
+
+
 def _revision_priority(record_revision: str | None, selected_revision: str | None) -> int:
     """Return revision-match priority for packet updates."""
 
@@ -1017,7 +1038,35 @@ def _validation_name(argv: list[str], index: int) -> str:
         return "lint"
     if "pip-audit" in lowered:
         return "dependency_audit"
+    if "pyplexity" in lowered and "check" in lowered:
+        return "quality_gate"
     return f"validation_{index}"
+
+
+def _validation_failure_reason(result: ValidationExecution, display: str) -> str:
+    """Return a public blocker message for a failed validation command."""
+
+    if result.returncode == -9:
+        return (
+            f"{result.name} timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds: "
+            f"{display}"
+        )
+    if result.name == "quality_gate":
+        if result.returncode == 1:
+            return f"quality_gate failed with exit code 1: {display}"
+        if result.returncode == 2:
+            return f"quality_gate config/runtime error with exit code 2: {display}"
+    return f"{result.name} failed with exit code {result.returncode}: {display}"
+
+
+def _command_output_text(value: bytes | str | None) -> str:
+    """Return a bounded text representation of subprocess timeout output."""
+
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")[-_VALIDATION_OUTPUT_LIMIT:]
+    return value[-_VALIDATION_OUTPUT_LIMIT:]
 
 
 def _split_command(command: str) -> list[str]:
@@ -1046,25 +1095,10 @@ def _split_command(command: str) -> list[str]:
         kernel32.LocalFree(argv_pointer)
 
 
-def _resolve_uv_command_prefix() -> tuple[str, ...] | None:
+def _resolve_uv_command_prefix(project_root: Path | None = None) -> tuple[str, ...] | None:
     """Resolve the executable prefix that should own `uv` commands."""
 
-    uv_path = shutil.which("uv")
-    if uv_path:
-        return (uv_path,)
-
-    scripts_dir = Path(site.getuserbase()) / ("Scripts" if os.name == "nt" else "bin")
-    executable_names = ("uv.exe", "uv") if os.name == "nt" else ("uv",)
-    for executable_name in executable_names:
-        candidate = scripts_dir / executable_name
-        if candidate.exists():
-            return (str(candidate.resolve()),)
-    if os.name == "nt":
-        py_launcher = shutil.which("py")
-        if py_launcher:
-            version = f"{sys.version_info.major}.{sys.version_info.minor}"
-            return (py_launcher, f"-{version}", "-m", "uv")
-    return None
+    return _shared_resolve_uv_command_prefix(untrusted_root=project_root)
 
 
 def _materialize_validation_command(

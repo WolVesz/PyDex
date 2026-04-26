@@ -5,10 +5,10 @@
 ## Commands
 
 ```powershell
-py -3.14 -m uv run python -m pydex.integration inspect --json
-py -3.14 -m uv run python -m pydex.integration plan --json
-py -3.14 -m uv run python -m pydex.integration record --work-id work-100-alpha --outcome merged --summary "Merged alpha cleanly." --provenance "commit abc123" --json
-py -3.14 -m uv run python -m pydex.integration history --json
+.\.venv\Scripts\python -m pydex.integration inspect --json
+.\.venv\Scripts\python -m pydex.integration plan --json
+.\.venv\Scripts\python -m pydex.integration record --work-id work-100-alpha --outcome merged --summary "Merged alpha cleanly." --provenance "commit abc123" --json
+.\.venv\Scripts\python -m pydex.integration history --json
 ```
 
 ## Runtime Contract

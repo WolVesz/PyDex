@@ -39,10 +39,14 @@ class LoadedOperatorSettings:
     settings: OperatorSettings
 
 
-def load_operator_settings(start: Path | None = None) -> LoadedOperatorSettings:
+def load_operator_settings(
+    start: Path | None = None,
+    *,
+    allow_uninitialized: bool = False,
+) -> LoadedOperatorSettings:
     """Resolve the active project root and load operator settings for it."""
 
-    project_root = find_project_root(start)
+    project_root = find_project_root(start, allow_uninitialized=allow_uninitialized)
     config_path = project_root / "config" / "pydex.yaml"
     merged_settings = _load_yaml_settings(config_path)
     merged_settings.update(_environment_overrides())

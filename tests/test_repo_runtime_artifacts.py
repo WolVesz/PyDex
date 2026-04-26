@@ -100,7 +100,18 @@ def test_repo_carried_workflow_artifacts_match_live_services() -> None:
 
     repo_root = _repo_root()
     runtime_root = repo_root / ".pydex"
-    if not runtime_root.is_dir():
+    required_paths = (
+        runtime_root / "integration" / "current-plan.json",
+        runtime_root / "assets" / "ownership-manifest.json",
+        runtime_root / "hooks" / "install-state.json",
+        repo_root / ".codex" / "pydex" / "hooks" / "hooks.json",
+        runtime_root / "mcp" / "install-state.json",
+        repo_root / ".codex" / "pydex" / "mcp" / "servers.json",
+        runtime_root / "notifications" / "latest-event.json",
+        runtime_root / "notifications" / "latest-scan.json",
+        runtime_root / "notifications" / "history.jsonl",
+    )
+    if not runtime_root.is_dir() or any(not path.is_file() for path in required_paths):
         pytest.skip("Repo-carried runtime artifacts are not available in this test environment.")
 
     integration_payload = json.loads(

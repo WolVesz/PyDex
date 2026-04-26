@@ -314,7 +314,7 @@ def setup(
 ) -> None:
     """Initialize or refresh the canonical `.pydex` runtime state."""
 
-    loaded, resolved_scope = _resolve_project_scope(scope)
+    loaded, resolved_scope = _resolve_project_scope(scope, allow_uninitialized=True)
     bridge_mode = cast(
         BridgeMode,
         compatibility_bridge or loaded.settings.compatibility_bridge_mode,
@@ -323,9 +323,12 @@ def setup(
         lambda: run_setup(
             scope=resolved_scope,
             compatibility_bridge_mode=bridge_mode,
+            start=loaded.project_root,
         )
     )
     _emit_report(report, json_output=json_output)
+    if report.status == "blocked":
+        raise typer.Exit(code=1)
 
 
 @app.command("status")
@@ -476,7 +479,7 @@ def initialize_inspect(
 ) -> None:
     """Inspect the current project and report the native initialize posture."""
 
-    report = _call_or_fail(InitializeWorkflowService().inspect_current_project)
+    report = _call_or_fail(lambda: InitializeWorkflowService().inspect_current_project())
     _emit_report(report, json_output=json_output)
 
 
@@ -720,10 +723,16 @@ def _emit_report(
         typer.echo(line)
 
 
-def _resolve_project_scope(scope: str | None) -> tuple[LoadedOperatorSettings, OperatorScope]:
+def _resolve_project_scope(
+    scope: str | None,
+    *,
+    allow_uninitialized: bool = False,
+) -> tuple[LoadedOperatorSettings, OperatorScope]:
     """Resolve scope for this packet and fail closed on any non-project mode."""
 
-    loaded = _call_or_fail(load_operator_settings)
+    loaded = _call_or_fail(
+        lambda: load_operator_settings(allow_uninitialized=allow_uninitialized)
+    )
     resolved_scope = resolve_scope(cast(OperatorScope | None, scope), loaded)
     if resolved_scope != "project":
         _fail(PROJECT_SCOPE_ONLY_MESSAGE)

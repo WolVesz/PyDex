@@ -30,6 +30,11 @@ from pydex.workflows.initialize.models import (
 from pydex.workflows.initialize.service import InitializeWorkflowService
 
 
+def _uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("uv",)
+
+
 def _seed_initialize_runtime(project_root: Path) -> None:
     runtime = RuntimeStateService(project_root)
     runtime.ensure_layout()
@@ -171,7 +176,7 @@ def test_workflow_service_surfaces_inspect_and_apply(
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "logging.yaml").write_text("version: 1\n", encoding="utf-8")
     _seed_initialize_runtime(tmp_path)
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         return CommandExecution(
@@ -255,7 +260,7 @@ def test_initialize_rerun_does_not_complete_non_initialize_packet(
         ]
     )
     runtime.write_current_views()
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         return CommandExecution(

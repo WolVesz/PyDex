@@ -15,6 +15,26 @@ from pydex.initialize.service import (
 from pydex.workflows.initialize.service import InitializeWorkflowService
 
 
+def _uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("uv",)
+
+
+def _missing_uv(_project_root: Path | None = None) -> None:
+    del _project_root
+    return None
+
+
+def _missing_project_root(
+    _start: Path | None = None,
+    *,
+    allow_uninitialized: bool = False,
+) -> Path:
+    del _start
+    del allow_uninitialized
+    raise FileNotFoundError("Could not find a PyDex project root")
+
+
 @pytest.fixture()
 def initialize_repo(tmp_path: Path) -> Path:
     """Create a minimal generic Python repo for initialize-service tests."""
@@ -32,7 +52,7 @@ def test_inspect_prefers_python_314_when_allowed(
 ) -> None:
     """Initialize inspection should prefer Python 3.14 when the repo allows it."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -63,7 +83,7 @@ def test_inspect_respects_requires_python_upper_bound(
         "[project]\nname = 'sample-app'\nrequires-python = '>=3.12,<3.14'\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -89,7 +109,7 @@ def test_inspect_blocks_when_python_version_pin_conflicts_with_requires_python(
     """Initialize should fail closed when `.python-version` contradicts `requires-python`."""
 
     (initialize_repo / ".python-version").write_text("3.11\n", encoding="utf-8")
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -118,7 +138,7 @@ def test_inspect_blocks_without_plan_intent_or_uv(
 ) -> None:
     """Inspection should fail closed when canonical planning context is missing."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _missing_uv)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -153,7 +173,7 @@ def test_inspect_blocks_when_multiple_packages_make_module_selection_ambiguous(
     (initialize_repo / "src" / "alpha_pkg" / "__init__.py").write_text("", encoding="utf-8")
     (initialize_repo / "src" / "beta_pkg").mkdir(parents=True)
     (initialize_repo / "src" / "beta_pkg" / "__init__.py").write_text("", encoding="utf-8")
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -187,7 +207,7 @@ def test_inspect_blocks_when_wheel_metadata_declares_multiple_packages(
         'packages = ["src/alpha_pkg", "src/beta_pkg"]\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(
@@ -215,7 +235,7 @@ def test_apply_creates_scaffold_and_runs_validation(
 ) -> None:
     """Initialize apply should scaffold the repo, bootstrap uv, and run validation."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         return CommandExecution(
@@ -254,6 +274,7 @@ def test_apply_creates_scaffold_and_runs_validation(
         "lint",
         "typecheck",
         "dependency_audit",
+        "quality_gate",
         "package_import",
     ]
     readme = (initialize_repo / "README.md").read_text(encoding="utf-8")
@@ -266,7 +287,7 @@ def test_apply_does_not_mutate_repo_when_prerequisite_toolchain_install_fails(
 ) -> None:
     """Blocked prerequisite toolchain preparation should not scaffold project files."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _missing_uv)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root
@@ -308,49 +329,31 @@ def test_apply_does_not_mutate_repo_when_prerequisite_toolchain_install_fails(
     assert not (initialize_repo / "config" / "pydex.yaml").exists()
 
 
-def test_workflow_inspect_supports_bare_repo_bootstrap(
+def test_workflow_inspect_requires_setup_before_bare_repo_bootstrap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The high-level initialize workflow should inspect a bare repo path without PyDex state."""
+    """The high-level initialize workflow should require setup-created runtime state."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.state.layout.find_project_root", _missing_project_root)
 
-    report = InitializeWorkflowService(tmp_path).inspect_current_project()
-
-    assert report.status == "ready"
-    assert report.project_root == str(tmp_path)
-    assert report.plan_revision == "bootstrap"
-    assert any(path.endswith("pyproject.toml") for path in report.missing_paths)
+    with pytest.raises(FileNotFoundError, match="Could not find a PyDex project root"):
+        InitializeWorkflowService(tmp_path).inspect_current_project()
+    assert not (tmp_path / ".pydex").exists()
 
 
-def test_workflow_apply_supports_bare_repo_bootstrap(
+def test_workflow_apply_requires_setup_before_bare_repo_bootstrap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The high-level initialize workflow should apply against a bare repo path."""
+    """The high-level initialize workflow should not bootstrap a bare repo path."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.state.layout.find_project_root", _missing_project_root)
 
-    def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
-        del project_root
-        return CommandExecution(
-            name=command.name,
-            argv=command.argv,
-            display=command.display,
-            returncode=0,
-            stdout="ok",
-            stderr="",
-        )
-
-    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
-
-    report = InitializeWorkflowService(tmp_path).apply_current_project()
-
-    assert report.status == "initialized"
-    assert report.plan_revision == "bootstrap"
-    assert any(path.endswith("pyproject.toml") for path in report.created_files)
-    assert (tmp_path / "pyproject.toml").exists()
+    with pytest.raises(FileNotFoundError, match="Could not find a PyDex project root"):
+        InitializeWorkflowService(tmp_path).apply_current_project()
+    assert not (tmp_path / ".pydex").exists()
+    assert not (tmp_path / "pyproject.toml").exists()
 
 
 def test_apply_blocks_when_post_init_harness_fails(
@@ -359,7 +362,7 @@ def test_apply_blocks_when_post_init_harness_fails(
 ) -> None:
     """Initialize apply should fail closed when the post-init harness does not pass."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         returncode = 1 if command.name == "typecheck" else 0
@@ -396,13 +399,57 @@ def test_apply_blocks_when_post_init_harness_fails(
     )
 
 
+def test_apply_reuses_inspection_uv_resolution(
+    initialize_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apply should not probe uv twice after inspect already resolved it."""
+
+    resolve_calls = 0
+
+    def fake_resolve(_project_root: Path | None = None) -> tuple[str, ...]:
+        del _project_root
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return ("uv",)
+
+    def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", fake_resolve)
+    monkeypatch.setattr("pydex.initialize.service._run_command", fake_run)
+
+    execution = InitializeRuntimeService(initialize_repo).apply(
+        InitializeContext(
+            plan_revision="plan-test",
+            next_ready_work_id="work-010-initialize-project",
+            target_outcome="Build a Python CLI.",
+            desired_final_output="A packaged CLI.",
+            purpose="Operators need a repeatable command surface.",
+            accepted_defaults=(),
+            worktree_policy=None,
+        )
+    )
+
+    assert execution.blocked_reasons == ()
+    assert resolve_calls == 1
+
+
 def test_apply_returns_early_when_plan_or_intent_is_missing(
     initialize_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Initialize apply should stop before scaffolding when canonical state is missing."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     execution = service.apply(
@@ -435,7 +482,7 @@ def test_apply_blocks_on_malformed_pyproject(
     """Initialize apply should fail closed when `pyproject.toml` is malformed."""
 
     (initialize_repo / "pyproject.toml").write_text("[project\nname='broken'\n", encoding="utf-8")
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     execution = service.apply(
@@ -463,7 +510,7 @@ def test_apply_returns_toolchain_blockers_without_validation(
 ) -> None:
     """Initialize apply should return the blocked toolchain result before validation."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     def fake_bootstrap_toolchain(
         **_: object,
     ) -> tuple[tuple[CommandExecution, ...], tuple[str, ...]]:
@@ -507,7 +554,7 @@ def test_apply_returns_uv_missing_when_bootstrap_yields_no_prefix(
 ) -> None:
     """Initialize apply should still fail closed if no runtime prefix is available."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _missing_uv)
     def fake_bootstrap_toolchain(
         **_: object,
     ) -> tuple[tuple[CommandExecution, ...], tuple[str, ...]]:
@@ -542,7 +589,7 @@ def test_apply_does_not_mutate_repo_when_uv_is_missing_and_install_is_not_allowe
 ) -> None:
     """Initialize should fail closed before scaffolding when uv is unavailable locally."""
 
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _missing_uv)
     service = InitializeRuntimeService(initialize_repo)
 
     execution = service.apply(
@@ -577,7 +624,7 @@ def test_apply_normalizes_existing_pyproject_and_respects_existing_package(
 
     (initialize_repo / "src" / "custom_pkg").mkdir(parents=True)
     (initialize_repo / "src" / "custom_pkg" / "__init__.py").write_text("", encoding="utf-8")
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root
@@ -631,7 +678,7 @@ def test_apply_normalizes_existing_flat_layout_package_without_shadowing(
 
     (initialize_repo / "custom_flat").mkdir()
     (initialize_repo / "custom_flat" / "__init__.py").write_text("", encoding="utf-8")
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
         del project_root
@@ -682,7 +729,7 @@ def test_apply_blocks_on_unsupported_dynamic_version_projects(
         "[project]\nname = 'sample-app'\ndynamic = ['version']\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     execution = service.apply(
@@ -719,7 +766,7 @@ def test_inspect_blocks_on_unsupported_dynamic_version_projects(
         "[project]\nname = 'sample-app'\ndynamic = ['version']\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", lambda: ("uv",))
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
     service = InitializeRuntimeService(initialize_repo)
 
     inspection = service.inspect(

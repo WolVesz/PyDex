@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +82,16 @@ def _failing_validation(
             stderr="failed",
         )
     ], ["tests failed with exit code 1"]
+
+
+def _py_uv_command(_project_root: Path | None = None) -> tuple[str, ...]:
+    del _project_root
+    return ("py", "-3.14", "-m", "uv")
+
+
+def _missing_uv(_project_root: Path | None = None) -> None:
+    del _project_root
+    return None
 
 
 def _seed_develop_runtime(project_root: Path) -> None:
@@ -1397,7 +1408,7 @@ def test_run_validation_commands_fail_closed_when_uv_is_missing(
     (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
     _seed_develop_runtime(tmp_path)
     monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
-    monkeypatch.setattr(develop_service_module, "_resolve_uv_command_prefix", lambda: None)
+    monkeypatch.setattr(develop_service_module, "_resolve_uv_command_prefix", _missing_uv)
 
     service = DevelopWorkflowService(tmp_path)
     packet = service._resolve_context(None).packet
@@ -1421,7 +1432,7 @@ def test_run_validation_commands_stop_after_first_real_failure(
     monkeypatch.setattr(
         develop_service_module,
         "_resolve_uv_command_prefix",
-        lambda: ("py", "-3.14", "-m", "uv"),
+        _py_uv_command,
     )
 
     calls: list[list[str]] = []
@@ -1466,7 +1477,7 @@ def test_run_validation_commands_report_missing_executable_startup_error(
     monkeypatch.setattr(
         develop_service_module,
         "_resolve_uv_command_prefix",
-        lambda: ("py", "-3.14", "-m", "uv"),
+        _py_uv_command,
     )
     monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
 
@@ -1484,6 +1495,42 @@ def test_run_validation_commands_report_missing_executable_startup_error(
 
     assert results == []
     assert "Could not start validation command `missing-tool --check`" in blocked_reasons[0]
+
+
+def test_run_validation_commands_timeout_becomes_blocked_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validation subprocesses should be bounded and reported cleanly on timeout."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(
+        develop_service_module,
+        "_resolve_uv_command_prefix",
+        _py_uv_command,
+    )
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+
+    def fake_run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        assert kwargs["timeout"] == develop_service_module._VALIDATION_COMMAND_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=30, output="partial")
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
+
+    service = DevelopWorkflowService(tmp_path)
+    packet = service._resolve_context(None).packet
+    assert packet is not None
+    packet = packet.model_copy(update={"validation_commands": ["uv run pytest"]})
+
+    results, blocked_reasons = service._run_validation_commands(packet)
+
+    assert len(results) == 1
+    assert results[0].returncode == -9
+    assert results[0].stdout == "partial"
+    assert blocked_reasons == [
+        "tests timed out after 1800 seconds: uv run pytest",
+    ]
 
 
 def test_run_validation_commands_require_nonempty_command_list(tmp_path: Path) -> None:
@@ -1626,7 +1673,11 @@ def test_develop_service_helper_functions_cover_path_and_revision_logic(
         develop_service_module._validation_name(["uv", "run", "pip-audit"], 4)
         == "dependency_audit"
     )
-    assert develop_service_module._validation_name(["python", "-m", "pydex"], 5) == "validation_5"
+    assert (
+        develop_service_module._validation_name(["uv", "run", "pyplexity", "check"], 5)
+        == "quality_gate"
+    )
+    assert develop_service_module._validation_name(["python", "-m", "pydex"], 6) == "validation_6"
     assert (
         develop_service_module._split_command("uv run pytest tests/workflows/develop -q")[0]
         == "uv"

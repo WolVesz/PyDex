@@ -67,6 +67,7 @@ def _packet(
             "uv run pyright",
             "uv run ruff check .",
             "uv run pip-audit .",
+            "uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json",
         ],
         parallel_safe=parallel_safe,
         parallelization_rationale=parallelization_rationale,

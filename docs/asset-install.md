@@ -35,10 +35,10 @@ This packet ships a standalone asset command surface without rewiring the root `
 the packet boundary:
 
 ```powershell
-py -3.14 -m uv run python -m pydex.assets install
-py -3.14 -m uv run python -m pydex.assets refresh
-py -3.14 -m uv run python -m pydex.assets status --json
-py -3.14 -m uv run python -m pydex.assets remove
+.\.venv\Scripts\python -m pydex.assets install
+.\.venv\Scripts\python -m pydex.assets refresh
+.\.venv\Scripts\python -m pydex.assets status --json
+.\.venv\Scripts\python -m pydex.assets remove
 ```
 
 The root `pydex assets ...` command family remains later CLI integration work.

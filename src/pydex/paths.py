@@ -10,15 +10,22 @@ from pathlib import Path
 _SHARED_RUNTIME_POINTER = Path(".pydex") / "shared-root.txt"
 _MANAGED_WORKTREE_ROOT = ".pydex-worktrees"
 _LEGACY_WORKTREE_ROOT = "worktrees"
+PYDEX_MODULE_PROBE_TIMEOUT_SECONDS = 30
 
 
-def find_project_root(start: Path | None = None) -> Path:
+def find_project_root(start: Path | None = None, *, allow_uninitialized: bool = False) -> Path:
     """Return the nearest PyDex project root from ``start`` or the current directory."""
 
     current = (start or Path.cwd()).resolve()
     for candidate in (current, *current.parents):
         if _looks_like_project_root(candidate):
             return candidate
+        if _looks_like_uninitialized_project_root(candidate):
+            if allow_uninitialized:
+                return candidate
+            break
+    if allow_uninitialized:
+        return current
     message = f"Could not find a PyDex project root from {current}."
     raise FileNotFoundError(message)
 
@@ -29,10 +36,10 @@ def package_root() -> Path:
     return Path(__file__).resolve().parent
 
 
-def runtime_owner_root(start: Path | None = None) -> Path:
+def runtime_owner_root(start: Path | None = None, *, allow_uninitialized: bool = False) -> Path:
     """Return the project root that owns the canonical `.pydex` runtime state."""
 
-    project_root = find_project_root(start)
+    project_root = find_project_root(start, allow_uninitialized=allow_uninitialized)
     pointer_path = project_root / _SHARED_RUNTIME_POINTER
     if not pointer_path.is_file():
         return project_root
@@ -48,7 +55,7 @@ def runtime_owner_root(start: Path | None = None) -> Path:
     else:
         owner_root = owner_root.resolve()
 
-    if not (owner_root / "pyproject.toml").is_file():
+    if not _looks_like_project_root(owner_root):
         message = (
             f"Runtime pointer at {pointer_path} does not resolve to a valid PyDex project root: "
             f"{owner_root}"
@@ -201,7 +208,14 @@ def require_local_operator_python(start: Path | None = None) -> Path:
 
 
 def _looks_like_project_root(candidate: Path) -> bool:
-    return (candidate / "pyproject.toml").is_file()
+    return (
+        (candidate / "pyproject.toml").is_file()
+        or (candidate / ".pydex" / "state").is_dir()
+    )
+
+
+def _looks_like_uninitialized_project_root(candidate: Path) -> bool:
+    return (candidate / ".git").exists()
 
 
 def _preferred_platform_candidates(
@@ -262,7 +276,8 @@ def _interpreter_supports_pydex_module(
             check=False,
             shell=False,
             env=probe_environment,
+            timeout=PYDEX_MODULE_PROBE_TIMEOUT_SECONDS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return completed.returncode == 0

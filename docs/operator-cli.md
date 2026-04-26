@@ -13,6 +13,17 @@
 - `pydex plan draft`
 - `pydex plan show`
 - `pydex plan review`
+- `pydex initialize inspect`
+- `pydex initialize apply`
+- `pydex develop inspect`
+- `pydex develop start`
+- `pydex develop validate`
+- `pydex develop complete`
+- `pydex develop block`
+- `pydex develop decision`
+- `pydex review inspect`
+- `pydex review prepare`
+- `pydex review run`
 - `pydex team inspect`
 - `pydex team plan`
 - `pydex team provision`
@@ -24,7 +35,9 @@
 - Project scope is the default.
 - The root `pydex` CLI currently exposes only project scope.
 - `.pydex/` is canonical runtime state.
-- `.codex-memory/` is an explicit compatibility bridge, not a default mirror.
+- `.codex-memory/` is an explicit ignored compatibility bridge, not tracked source.
+- PyDex installs require GitHub access in the current shipping model because PyPlexity is a runtime
+  dependency sourced from `git+https://github.com/WolVesz/PyPlexity.git`.
 - `pydex launch` prefers the packaged project-local operator under `.pydex/operator` when it exists, otherwise it falls back to the project-local `.venv` interpreter and then the current interpreter.
 - The project-local asset lifecycle now exists through `python -m pydex.assets ...`, but root CLI integration for `pydex assets ...` is still later work.
 - The planning engine now lives on the root CLI and is allowed to wire `src/pydex/cli/**`
@@ -34,7 +47,32 @@
 
 ## Setup Modes
 
-`pydex setup` always refreshes canonical current views from `.pydex/state`.
+`pydex setup` always refreshes canonical current views from `.pydex/state` and verifies that `uv`
+is runnable for the active PyDex environment.
+
+Toolchain bootstrap behavior:
+
+- Setup may be the first PyDex command in an empty target directory. If no parent PyDex project,
+  Python project, or Git repository is found, setup treats the current directory as the new project
+  root and creates `.pydex/` there.
+- If setup starts inside an existing parent PyDex project, Python project, or Git repository, it
+  uses that parent root instead of creating a second runtime root below it.
+- If a working active-environment `uv` is present, setup reports `toolchain_status=ready`.
+- If the active virtual environment does not already provide `uv`, setup installs `uv` into that
+  same environment with the active interpreter's isolated pip command, then reports
+  `toolchain_status=installed`. The install subprocess runs from the interpreter directory, not the
+  untrusted target repo root.
+- If PyDex is not running inside a virtual environment, setup reports `status=blocked`, includes a
+  blocker explaining how to activate or create a venv, and does not use or install global or
+  user-scope tools.
+- Setup does not create the target project `.venv/` or run dependency sync. Initialize owns project
+  scaffold, target `.venv/`, and `uv sync`.
+- The shared resolver does not trust a `uv` executable found in the current target repo through
+  PATH unless its original PATH location belongs to the active interpreter environment.
+
+JSON setup output includes `status`, `toolchain_status`, `uv_command`, `toolchain_actions`, and
+`blocked_reasons` in addition to the runtime-state fields. Plain-text setup output includes the
+same status, action, toolchain, and blocker information as key-value lines.
 
 Optional compatibility bridge behavior:
 
@@ -42,6 +80,18 @@ Optional compatibility bridge behavior:
   Imports `.codex-memory/*.jsonl` into canonical `.pydex/state` and rebuilds current views.
 - `--compatibility-bridge export`
   Refreshes canonical current views, then explicitly exports canonical ledgers to `.codex-memory/`.
+
+## Validation Gate
+
+Generated Python projects include PyPlexity as the default deterministic quality gate:
+
+```powershell
+uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json
+```
+
+PyDex reports this command as `quality_gate`. Exit code `1` blocks as a quality failure, while exit
+code `2` blocks as a PyPlexity configuration or runtime failure. The JSON artifact can be inspected
+at `.pydex/artifacts/pyplexity.json`.
 
 ## Status And Resume
 

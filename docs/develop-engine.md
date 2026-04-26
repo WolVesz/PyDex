@@ -7,12 +7,12 @@ The develop engine turns the active executable work packet into a durable operat
 The native develop commands are:
 
 ```powershell
-py -3.14 -m uv run pydex develop inspect --json
-py -3.14 -m uv run pydex develop start --json
-py -3.14 -m uv run pydex develop validate --json
-py -3.14 -m uv run pydex develop complete --summary "Completed the packet." --json
-py -3.14 -m uv run pydex develop block --summary "Blocked on validation." --reason "Tests failed." --json
-py -3.14 -m uv run pydex develop decision --kind architecture --summary "Keep serial execution." --rationale "The develop lane should stabilize before orchestration expands." --json
+.\.venv\Scripts\pydex develop inspect --json
+.\.venv\Scripts\pydex develop start --json
+.\.venv\Scripts\pydex develop validate --json
+.\.venv\Scripts\pydex develop complete --summary "Completed the packet." --json
+.\.venv\Scripts\pydex develop block --summary "Blocked on validation." --reason "Tests failed." --json
+.\.venv\Scripts\pydex develop decision --kind architecture --summary "Keep serial execution." --rationale "The develop lane should stabilize before orchestration expands." --json
 ```
 
 ## Packet Resolution
@@ -32,9 +32,9 @@ The develop engine enforces:
 - changed-file scope checks against `allowed_write_paths` and `forbidden_write_paths`
 - targeted packet validation commands before completion
 
-PyDex ignores runtime byproducts such as `.pydex/**`, `.codex-memory/**`, `__pycache__/**`,
-`.pytest_cache/**`, `.ruff_cache/**`, `.mypy_cache/**`, `.coverage*`, and `htmlcov/**` when it
-checks changed-file scope.
+PyDex ignores runtime byproducts such as `.pydex/**`, `.codex/**`, `.codex-memory/**`,
+`.cache/**`, `__pycache__/**`, `.pytest_cache/**`, `.ruff_cache/**`, `.mypy_cache/**`,
+`.coverage*`, and `htmlcov/**` when it checks changed-file scope.
 Pre-existing dirty files do not block a queued or ready packet before activation. Once a packet
 becomes active, scope checks tighten to the files changed during that packet's active window.
 If `git status` is unavailable, PyDex fails closed instead of claiming that packet write-boundary
@@ -66,6 +66,9 @@ the latest progress state.
   commands, including machine-readable JSON under `--json`.
 - If a validation command cannot be started, PyDex returns a blocked result instead of crashing the
   workflow.
+- PyPlexity validation is reported as `quality_gate`. Exit code `1` blocks as a quality failure;
+  exit code `2` blocks as a config/runtime failure. When it runs, PyDex notes the JSON artifact at
+  `.pydex/artifacts/pyplexity.json`.
 
 ## Current Packet Contract
 
@@ -76,6 +79,7 @@ uv run pytest tests/workflows/develop tests/cli/test_develop_commands.py -q --no
 uv run pyright src/pydex/workflows/develop src/pydex/cli tests/workflows/develop tests/cli/test_develop_commands.py
 uv run ruff check src/pydex/workflows/develop src/pydex/cli tests/workflows/develop tests/cli/test_develop_commands.py
 uv run pip-audit
+uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json
 ```
 
 The packet-local pytest command uses `--no-cov` so targeted develop-engine validation does not

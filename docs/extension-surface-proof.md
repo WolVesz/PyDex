@@ -8,7 +8,7 @@ consumer repositories outside this workspace.
 The executable proof runner is:
 
 ```powershell
-py -3.14 -m uv run python scripts/run_extension_surface_proof.py --scenario all --json
+.\.venv\Scripts\python scripts/run_extension_surface_proof.py --scenario all --json
 ```
 
 ## Scenarios
@@ -43,12 +43,17 @@ That means the ML proof validates:
 It does not claim that heavyweight ML runtime execution is required for release-1 replacement
 readiness.
 
-## Evidence Bundle
+## Public Evidence Bundle
 
 The extension proof bundle must produce:
 
-- packaged-operator command transcripts for each profile
-- parsed JSON reports for plan and initialize across every scenario
+- sanitized public summaries under `docs/proofs/*.json`
+- packaged-operator command names and return codes for each profile
+- setup/toolchain status for each fixture repo
+- workflow status and validation command results across every scenario
 - review-clean evidence for the API and data scenarios
-- current-state replay artifacts from the seeded temporary external fixture repos
+- current-state replay facts from the seeded temporary external fixture repos
 - profile-specific proof notes that explain exactly what was proven
+
+Raw proof transcripts are local-only evidence and belong under `.pydex/proofs/raw/`, not
+`docs/proofs/`.

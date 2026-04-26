@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydex.config import BridgeMode, LoadedOperatorSettings, OperatorScope, load_operator_settings
 from pydex.models.state import CurrentBlocker, StateSnapshot
@@ -20,6 +21,7 @@ from pydex.paths import (
     runtime_state_root,
 )
 from pydex.state import RuntimeStateService, build_runtime_layout
+from pydex.toolchain import ToolchainCommandResult, bootstrap_uv_in_active_environment
 
 REQUIRED_COMPATIBILITY_FILES = (
     "session-ledger.jsonl",
@@ -202,10 +204,15 @@ class ResumeReport:
 class SetupReport:
     """Result of a project-scope setup run."""
 
+    status: Literal["ready", "blocked"]
     project_root: Path
     scope: OperatorScope
     compatibility_bridge_mode: BridgeMode
     action: str
+    toolchain_status: Literal["ready", "installed", "blocked"]
+    uv_command: tuple[str, ...] | None
+    toolchain_actions: tuple[ToolchainCommandResult, ...]
+    blocked_reasons: tuple[str, ...]
     runtime_state_root: Path
     compatibility_root: Path
     config_path: Path
@@ -217,10 +224,15 @@ class SetupReport:
         """Return a JSON-serializable view of the setup report."""
 
         return {
+            "status": self.status,
             "project_root": str(self.project_root),
             "scope": self.scope,
             "compatibility_bridge_mode": self.compatibility_bridge_mode,
             "action": self.action,
+            "toolchain_status": self.toolchain_status,
+            "uv_command": list(self.uv_command) if self.uv_command is not None else None,
+            "toolchain_actions": [action.as_dict() for action in self.toolchain_actions],
+            "blocked_reasons": list(self.blocked_reasons),
             "runtime_state_root": str(self.runtime_state_root),
             "compatibility_root": str(self.compatibility_root),
             "config_path": str(self.config_path),
@@ -232,15 +244,25 @@ class SetupReport:
     def as_lines(self) -> list[str]:
         """Render the setup report as plain-text key-value lines."""
 
-        return [
+        lines = [
+            f"status={self.status}",
             f"project_root={self.project_root}",
             f"scope={self.scope}",
             f"action={self.action}",
+            f"toolchain_status={self.toolchain_status}",
             f"compatibility_bridge_mode={self.compatibility_bridge_mode}",
             f"runtime_state_root={self.runtime_state_root}",
             f"plan_revision={self.plan_revision}",
             f"next_ready_work_id={self.next_ready_work_id}",
         ]
+        if self.uv_command is not None:
+            lines.append("uv_command=" + " ".join(self.uv_command))
+        lines.extend(
+            f"toolchain_action={action.name}:{action.returncode}:{action.public_display()}"
+            for action in self.toolchain_actions
+        )
+        lines.extend(f"blocked_reason={reason}" for reason in self.blocked_reasons)
+        return lines
 
 
 @dataclass(frozen=True)
@@ -438,8 +460,30 @@ def run_setup(
     if scope != "project":
         message = "PyDex currently supports only project scope for `pydex setup`."
         raise ValueError(message)
-    loaded = load_operator_settings(start)
-    service = RuntimeStateService(loaded.project_root)
+    loaded = load_operator_settings(start, allow_uninitialized=True)
+    service = RuntimeStateService(loaded.project_root, allow_uninitialized=True)
+    toolchain = bootstrap_uv_in_active_environment(
+        cwd=loaded.project_root,
+        untrusted_root=loaded.project_root,
+    )
+    if toolchain.status == "blocked":
+        return SetupReport(
+            status="blocked",
+            project_root=loaded.project_root,
+            scope=scope,
+            compatibility_bridge_mode=compatibility_bridge_mode,
+            action="blocked_toolchain_bootstrap",
+            toolchain_status=toolchain.status,
+            uv_command=toolchain.uv_command,
+            toolchain_actions=toolchain.actions,
+            blocked_reasons=toolchain.blocked_reasons,
+            runtime_state_root=service.layout.runtime_root,
+            compatibility_root=service.layout.compatibility_root,
+            config_path=loaded.config_path,
+            config_exists=loaded.config_exists,
+            plan_revision=None,
+            next_ready_work_id=None,
+        )
     if compatibility_bridge_mode == "import":
         snapshot = service.bootstrap_from_codex_memory()
         action = "bootstrapped_from_codex_memory"
@@ -452,10 +496,15 @@ def run_setup(
         action = "refreshed_current_views_and_exported_codex_memory_bridge"
 
     return SetupReport(
+        status="ready",
         project_root=loaded.project_root,
         scope=scope,
         compatibility_bridge_mode=compatibility_bridge_mode,
         action=action,
+        toolchain_status=toolchain.status,
+        uv_command=toolchain.uv_command,
+        toolchain_actions=toolchain.actions,
+        blocked_reasons=toolchain.blocked_reasons,
         runtime_state_root=service.layout.runtime_root,
         compatibility_root=service.layout.compatibility_root,
         config_path=loaded.config_path,
