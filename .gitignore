@@ -17,5 +17,6 @@ __pycache__/
 .mypy_cache/
 .pyrightcache/
 htmlcov/
-docs/plans/pydex-intent-contract.md
-docs/plans/work-070-notes.md
+docs/plans/*
+docs/proofs/*
+uv.lock
