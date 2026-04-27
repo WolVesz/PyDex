@@ -10,6 +10,8 @@
 - `pydex resume`
 - `pydex launch`
 - `pydex config show`
+- `pydex codex policy inspect`
+- `pydex codex policy render`
 - `pydex plan draft`
 - `pydex plan show`
 - `pydex plan review`
@@ -44,6 +46,8 @@
   even though the underlying planning logic lives under `src/pydex/workflows/plan/**`.
 - Provisioned worktrees use `.pydex/shared-root.txt` so canonical runtime state continues to live
   under the owner repo instead of drifting into per-worktree copies.
+- PyDex stores Codex model and reasoning policy in project config, inspects global Codex settings
+  read-only, and reports Fast-mode policy violations instead of mutating user config.
 
 ## Setup Modes
 
@@ -108,8 +112,22 @@ Supported keys:
 - `compatibility_bridge_mode`
 - `launch_default_command`
 - `logging_profile`
+- `codex_policy`
+
+`codex_policy` defaults forbid Fast mode, map planning and QA workflows to `gpt-5.5` with
+`xhigh` reasoning, and map develop/initialize workflows to `gpt-5.5` with `medium` reasoning.
+`pydex config show` and `pydex doctor` include the current Codex policy status and any blocked
+Fast-mode reasons.
 
 Environment variables with the `PYDEX_` prefix override YAML values.
+
+## Codex Policy Surface
+
+- `pydex codex policy inspect --json` reads the project policy plus `~/.codex/config.toml` and
+  reports disallowed root/profile `service_tier = "fast"` or `[features].fast_mode = true`.
+- `pydex codex policy render --profile planning|qa|develop` prints a safe settings snippet with
+  the configured model, reasoning effort, and `fast_mode = false`.
+- The policy surface never edits global Codex settings.
 
 ## Planning Surface
 
@@ -121,6 +139,8 @@ Environment variables with the `PYDEX_` prefix override YAML values.
   current packet statuses, and packet order from canonical replay.
 - `pydex plan review` runs the deterministic local Socratic hardening pass against the current
   canonical plan.
+- Plan review flags missing repo/QA grounding, root-wide packet scope, speculative abstractions,
+  broad rewrites, missing acceptance evidence, and missing validation evidence before packets lock.
 
 ## Team Surface
 

@@ -12,6 +12,7 @@ from typing import TypedDict
 
 from pydantic import ValidationError
 
+from pydex.codex_policy import CodexPolicyService
 from pydex.mcp.models import (
     MCPInspectReport,
     MCPInstalledServer,
@@ -548,12 +549,16 @@ class MCPService:
     def _read_repo_resource(self, uri: str) -> dict[str, object]:
         snapshot = self.runtime.derive_current_views_read_only()
         if uri == "pydex://repo/project":
+            codex_policy_report = CodexPolicyService(self.layout.project_root).inspect()
             return {
                 "project_root": str(self.layout.project_root),
                 "runtime_root": str(self.layout.runtime_root),
                 "compatibility_root": str(self.runtime.layout.compatibility_root),
                 "plan_revision": snapshot.plan.plan_revision,
                 "next_ready_work_id": snapshot.work.next_ready_work_id,
+                "codex_policy_status": codex_policy_report.status,
+                "codex_policy_blocked_reasons": list(codex_policy_report.blocked_reasons),
+                "codex_policy_workflow_profiles": dict(codex_policy_report.workflow_profiles),
             }
         if uri == "pydex://repo/entities":
             return {

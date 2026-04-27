@@ -1864,6 +1864,12 @@ def _build_agents_md(pydantic_heavy: bool) -> str:
         "- Prefer Typer for CLIs and FastAPI for APIs.\n"
         "- Keep runtime config in `config/*.yaml` and tool config in `pyproject.toml`.\n"
         "- Use Pyright, pytest coverage, Ruff, `pip-audit`, and PyPlexity in the local harness.\n"
+        "- Ground plans in the existing repository before locking packets.\n"
+        "- Prefer the smallest packet that can deliver the accepted goal correctly.\n"
+        "- Avoid speculative abstractions, broad rewrites, and dependencies that the plan "
+        "does not require.\n"
+        "- Require review and QA to check scope against the accepted plan, intent contract, "
+        "packet boundaries, and allowed write paths.\n"
         "- Prefer `pydantic.BaseModel` at system boundaries, `dataclass` for "
         "simple internal domain objects, and plain `dict` only for "
         "short-lived transport or SQL parameter maps.\n"
@@ -1938,6 +1944,7 @@ def _build_operator_config() -> str:
         "launch_default_command:\n"
         "  - status\n"
         "logging_profile: dev\n"
+        + _codex_policy_config_block()
     )
 
 
@@ -2011,11 +2018,43 @@ def _normalize_operator_config(path: Path) -> bool:
     )
     updated = re.sub(r"(?m)^default_scope:\s*.*\n?", "", updated)
     updated = re.sub(r"(?m)^user_scope_enabled:\s*.*\n?", "", updated)
+    if not re.search(r"(?m)^codex_policy\s*:", updated):
+        updated = updated.rstrip() + "\n" + _codex_policy_config_block()
     updated = re.sub(r"\n{3,}", "\n\n", updated).strip() + "\n"
     if updated == content:
         return False
     path.write_text(updated, encoding="utf-8")
     return True
+
+
+def _codex_policy_config_block() -> str:
+    """Return the generated Codex policy YAML block without duplicating root settings."""
+
+    return (
+        "codex_policy:\n"
+        "  forbid_fast_mode: true\n"
+        "  profiles:\n"
+        "    planning:\n"
+        "      model: gpt-5.5\n"
+        "      model_reasoning_effort: xhigh\n"
+        "      plan_mode_reasoning_effort: xhigh\n"
+        "    qa:\n"
+        "      model: gpt-5.5\n"
+        "      model_reasoning_effort: xhigh\n"
+        "    develop:\n"
+        "      model: gpt-5.5\n"
+        "      model_reasoning_effort: medium\n"
+        "  workflow_profiles:\n"
+        "    plan: planning\n"
+        "    plan_review: planning\n"
+        "    team: planning\n"
+        "    merge: planning\n"
+        "    review: qa\n"
+        "    recursive_qa: qa\n"
+        "    release_signoff: qa\n"
+        "    initialize: develop\n"
+        "    develop: develop\n"
+    )
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:

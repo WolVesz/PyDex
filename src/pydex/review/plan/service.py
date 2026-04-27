@@ -9,6 +9,19 @@ _INITIALIZE_HANDOFFS = {"pydex initialize", "$initialize"}
 _DEVELOP_HANDOFFS = {"pydex develop", "$develop"}
 _REVIEW_HANDOFFS = {"pydex review", "$recursive-review-qa"}
 _BASE_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
+_ROOT_WIDE_SCOPE_PATTERNS = {"", ".", "./", "*", "**", "./**", "**/*", "./**/*"}
+_BROAD_OBJECTIVE_MARKERS = (
+    "do everything",
+    "rewrite everything",
+    "rewrite the whole",
+    "refactor everything",
+    "refactor the whole",
+    "whole repo",
+    "entire repo",
+    "generic abstraction",
+    "abstraction layer",
+    "framework for",
+)
 
 
 class LocalSocraticPlanReviewer:
@@ -73,6 +86,25 @@ class LocalSocraticPlanReviewer:
                     requires_user_decision=True,
                 )
             )
+        if not intent.qa_scope_input.strip():
+            issues.append(
+                PlanReviewIssue(
+                    issue_id="PLAN-GROUNDING-001",
+                    severity="medium",
+                    title="Plan lacks explicit QA grounding input",
+                    rationale=(
+                        "Planning should record the repo and QA context it used before "
+                        "locking executable packet scope."
+                    ),
+                    recommendation=(
+                        "Capture the concrete repo state or QA scope that anchors this plan."
+                    ),
+                    socratic_question=(
+                        "What existing project state proves these packets are the right "
+                        "smallest next steps?"
+                    ),
+                )
+            )
         if len(packets) < 2:
             issues.append(
                 PlanReviewIssue(
@@ -116,6 +148,7 @@ class LocalSocraticPlanReviewer:
                         ),
                     )
                 )
+            issues.extend(self._packet_scope_issues(packet))
             missing_markers = [
                 marker
                 for marker in _mandatory_validation_markers(intent)
@@ -188,6 +221,85 @@ class LocalSocraticPlanReviewer:
             verdict=verdict,
             issues=issues,
         )
+
+    def _packet_scope_issues(self, packet: WorkPacketRecord) -> list[PlanReviewIssue]:
+        """Return scope, evidence, and simplicity issues for one packet."""
+
+        issues: list[PlanReviewIssue] = []
+        if not packet.acceptance_criteria:
+            issues.append(
+                PlanReviewIssue(
+                    issue_id=f"PLAN-EVIDENCE-{packet.work_id}",
+                    severity="medium",
+                    title=f"{packet.work_id} lacks acceptance evidence",
+                    rationale=(
+                        "Packets need explicit acceptance criteria so QA can judge whether "
+                        "changes support the accepted plan instead of adjacent work."
+                    ),
+                    recommendation=(
+                        "Add concrete acceptance criteria that tie the packet to the accepted "
+                        "intent and validation evidence."
+                    ),
+                    socratic_question=(
+                        "What observable result proves this packet is done without widening "
+                        "into nearby concerns?"
+                    ),
+                )
+            )
+        root_wide_patterns = [
+            pattern
+            for pattern in packet.allowed_write_paths
+            if pattern.strip().replace("\\", "/") in _ROOT_WIDE_SCOPE_PATTERNS
+        ]
+        if root_wide_patterns:
+            issues.append(
+                PlanReviewIssue(
+                    issue_id=f"PLAN-SCOPE-{packet.work_id}",
+                    severity="high",
+                    title=f"{packet.work_id} uses root-wide write scope",
+                    rationale=(
+                        "Root-wide allowed paths make it too easy for implementation or QA "
+                        "to accept behavior outside the packet's plan contract."
+                    ),
+                    recommendation=(
+                        "Replace root-wide patterns with the smallest source, test, docs, and "
+                        "config paths needed for this packet."
+                    ),
+                    socratic_question=(
+                        "Which exact paths must change for this packet, and which should stay "
+                        "reserved for a later plan revision?"
+                    ),
+                )
+            )
+        scope_text = " ".join(
+            [
+                packet.title,
+                packet.objective,
+                *packet.deliverables,
+                *packet.acceptance_criteria,
+            ]
+        ).casefold()
+        if any(marker in scope_text for marker in _BROAD_OBJECTIVE_MARKERS):
+            issues.append(
+                PlanReviewIssue(
+                    issue_id=f"PLAN-SIMPLICITY-{packet.work_id}",
+                    severity="medium",
+                    title=f"{packet.work_id} describes overly broad or speculative work",
+                    rationale=(
+                        "Broad rewrite language and speculative abstraction plans weaken "
+                        "small-packet discipline and make scope creep harder to detect."
+                    ),
+                    recommendation=(
+                        "Narrow the packet to the smallest concrete behavior, interface, or "
+                        "quality gate needed for the accepted plan."
+                    ),
+                    socratic_question=(
+                        "What is the smallest correct version of this packet that still "
+                        "satisfies the user's goal?"
+                    ),
+                )
+            )
+        return issues
 
     def _flow_issues(self, packets: list[WorkPacketRecord]) -> list[PlanReviewIssue]:
         """Return flow-level findings for either a delivery draft or a broader roadmap."""

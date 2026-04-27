@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from pydex.codex_policy import CodexPolicyService
+from pydex.codex_policy.models import policy_summary
 from pydex.config import BridgeMode, LoadedOperatorSettings, OperatorScope, load_operator_settings
 from pydex.models.state import CurrentBlocker, StateSnapshot
 from pydex.paths import (
@@ -56,6 +58,8 @@ class DoctorReport:
     config_exists: bool
     setup_required: bool
     compatibility_bridge_available: bool
+    codex_policy_status: str
+    codex_policy_blocked_reasons: list[str]
     next_ready_work_id: str | None
     plan_revision: str | None
 
@@ -71,6 +75,8 @@ class DoctorReport:
             "config_exists": self.config_exists,
             "setup_required": self.setup_required,
             "compatibility_bridge_available": self.compatibility_bridge_available,
+            "codex_policy_status": self.codex_policy_status,
+            "codex_policy_blocked_reasons": self.codex_policy_blocked_reasons,
             "next_ready_work_id": self.next_ready_work_id,
             "plan_revision": self.plan_revision,
         }
@@ -86,8 +92,13 @@ class DoctorReport:
             f"config_path={self.config_path}",
             f"setup_required={self.setup_required}",
             f"compatibility_bridge_available={self.compatibility_bridge_available}",
+            f"codex_policy_status={self.codex_policy_status}",
             f"plan_revision={self.plan_revision}",
             f"next_ready_work_id={self.next_ready_work_id}",
+            *[
+                f"codex_policy_blocked={reason}"
+                for reason in self.codex_policy_blocked_reasons
+            ],
         ]
 
 
@@ -304,6 +315,9 @@ class ConfigReport:
     compatibility_bridge_mode: BridgeMode
     launch_default_command: list[str]
     logging_profile: str
+    codex_policy: dict[str, object]
+    codex_policy_status: str
+    codex_policy_blocked_reasons: list[str]
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-serializable view of the config report."""
@@ -315,6 +329,9 @@ class ConfigReport:
             "compatibility_bridge_mode": self.compatibility_bridge_mode,
             "launch_default_command": self.launch_default_command,
             "logging_profile": self.logging_profile,
+            "codex_policy": self.codex_policy,
+            "codex_policy_status": self.codex_policy_status,
+            "codex_policy_blocked_reasons": self.codex_policy_blocked_reasons,
         }
 
     def as_lines(self) -> list[str]:
@@ -329,6 +346,7 @@ def build_doctor_report(start: Path | None = None) -> DoctorReport:
     loaded = load_operator_settings(start)
     snapshot = _load_snapshot_if_initialized(loaded.project_root)
     status_report = build_status_report(loaded.project_root, loaded=loaded, snapshot=snapshot)
+    codex_policy_report = CodexPolicyService(loaded.project_root).inspect()
     return DoctorReport(
         project_root=loaded.project_root,
         python_version=platform.python_version(),
@@ -338,6 +356,8 @@ def build_doctor_report(start: Path | None = None) -> DoctorReport:
         config_exists=loaded.config_exists,
         setup_required=status_report.setup_required,
         compatibility_bridge_available=_compatibility_bridge_available(loaded.project_root),
+        codex_policy_status=codex_policy_report.status,
+        codex_policy_blocked_reasons=list(codex_policy_report.blocked_reasons),
         next_ready_work_id=status_report.next_ready_work_id,
         plan_revision=status_report.plan_revision,
     )
@@ -347,6 +367,7 @@ def build_config_report(start: Path | None = None) -> ConfigReport:
     """Build the resolved project-local operator config report."""
 
     loaded = load_operator_settings(start)
+    codex_policy_report = CodexPolicyService(loaded.project_root).inspect()
     return ConfigReport(
         project_root=loaded.project_root,
         config_path=loaded.config_path,
@@ -354,6 +375,9 @@ def build_config_report(start: Path | None = None) -> ConfigReport:
         compatibility_bridge_mode=loaded.settings.compatibility_bridge_mode,
         launch_default_command=loaded.settings.launch_default_command,
         logging_profile=loaded.settings.logging_profile,
+        codex_policy=policy_summary(loaded.settings.codex_policy),
+        codex_policy_status=codex_policy_report.status,
+        codex_policy_blocked_reasons=list(codex_policy_report.blocked_reasons),
     )
 
 

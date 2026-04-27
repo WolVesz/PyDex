@@ -21,6 +21,7 @@ ROOT_COMMANDS = (
     "status",
     "resume",
     "config",
+    "codex",
     "plan",
     "initialize",
     "develop",

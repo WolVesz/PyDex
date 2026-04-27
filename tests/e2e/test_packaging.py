@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -385,6 +386,10 @@ def test_fresh_wheel_exposes_current_config_surface(tmp_path: Path) -> None:
     config_show = subprocess.run(
         [str(python), "-m", "pydex", "config", "show", "--json"],
         cwd=_repo_root(),
+        env={
+            **os.environ,
+            "PYDEX_CODEX_CONFIG_PATH": str(tmp_path / "missing-codex-config.toml"),
+        },
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -397,6 +402,8 @@ def test_fresh_wheel_exposes_current_config_surface(tmp_path: Path) -> None:
     assert payload["compatibility_bridge_mode"] == "off"
     assert payload["launch_default_command"] == ["status"]
     assert payload["logging_profile"] == "dev"
+    assert payload["codex_policy_status"] == "ready"
+    assert payload["codex_policy"]["profiles"]["planning"]["model_reasoning_effort"] == "xhigh"
     assert "default_scope" not in payload
     assert "user_scope_enabled" not in payload
 

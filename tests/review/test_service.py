@@ -825,13 +825,16 @@ def test_prepare_excludes_forbidden_artifacts_from_scope(
     _append_release_signoff_packets(tmp_path)
     (tmp_path / "src" / "secret").mkdir(parents=True, exist_ok=True)
     (tmp_path / "src" / "secret" / "hidden.py").write_text("SECRET = True\n", encoding="utf-8")
-    (tmp_path / "src" / "visible.py").write_text("VISIBLE = True\n", encoding="utf-8")
+    (tmp_path / "src" / "pydex" / "review" / "visible.py").write_text(
+        "VISIBLE = True\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
 
     report = ReviewWorkflowService(tmp_path).prepare_current_review("work-049-review-runtime")
 
     assert report.status == "ready"
-    assert "src/visible.py" in report.artifact_paths
+    assert "src/pydex/review/visible.py" in report.artifact_paths
     assert "src/secret/hidden.py" not in report.artifact_paths
 
 
@@ -847,13 +850,91 @@ def test_run_emits_out_of_scope_observation_for_forbidden_scope(
         review_forbidden_write_paths=["src/secret/**"],
     )
     _append_release_signoff_packets(tmp_path)
-    (tmp_path / "src" / "visible.py").write_text('"""visible."""\n', encoding="utf-8")
+    (tmp_path / "src" / "pydex" / "review" / "visible.py").write_text(
+        '"""visible."""\n',
+        encoding="utf-8",
+    )
     monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
 
     report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
 
     assert report.status == "clean"
     assert [entry.finding_id for entry in report.out_of_scope_findings] == ["REVIEW-SCOPE-001"]
+
+
+def test_run_flags_plan_scope_creep_as_blocking_qa_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA should block source surfaces that drift beyond the accepted packet intent."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=[
+            "src/pydex/review/**",
+            "src/pydex/orchestration/**",
+            "tests/review/**",
+            "docs/**",
+        ],
+        review_forbidden_write_paths=[],
+    )
+    _append_release_signoff_packets(tmp_path)
+    (tmp_path / "src" / "pydex" / "orchestration").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "pydex" / "orchestration" / "server.py").write_text(
+        '"""Orchestration runtime."""\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    finding = next(
+        entry
+        for entry in report.in_scope_findings
+        if entry.finding_id == "REVIEW-SCOPE-CREEP-001"
+    )
+    assert finding.classification == "scope_creep"
+    assert finding.artifact_paths == ["src/pydex/orchestration/server.py"]
+    outcomes = {entry.role: entry for entry in report.reviewer_outcomes}
+    assert outcomes["Plan Scope Guard"].verdict == "needs_fixes"
+
+
+def test_run_flags_single_out_of_scope_source_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lone source artifact outside accepted packet intent should fail closed."""
+
+    _seed_review_runtime(
+        tmp_path,
+        include_source=False,
+        review_dependencies=[],
+        review_allowed_write_paths=[
+            "src/pydex/orchestration/**",
+            "tests/review/**",
+            "docs/**",
+        ],
+        review_forbidden_write_paths=[],
+    )
+    _append_release_signoff_packets(tmp_path)
+    (tmp_path / "src" / "pydex" / "orchestration").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "pydex" / "orchestration" / "server.py").write_text(
+        '"""Orchestration runtime."""\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    finding = next(
+        entry
+        for entry in report.in_scope_findings
+        if entry.finding_id == "REVIEW-SCOPE-CREEP-001"
+    )
+    assert finding.classification == "scope_creep"
+    assert finding.artifact_paths == ["src/pydex/orchestration/server.py"]
 
 
 def test_run_surfaces_semantic_python_findings(
@@ -1049,6 +1130,9 @@ def test_run_keeps_dependency_docs_and_tests_from_satisfying_target_packet(
 
     assert report.status == "clean"
     assert report.in_scope_findings == []
+    assert "REVIEW-SCOPE-CREEP-001" not in {
+        entry.finding_id for entry in report.in_scope_findings
+    }
 
 
 def test_run_flags_missing_tests_and_docs_when_source_exists_only_in_done_dependency_scope(

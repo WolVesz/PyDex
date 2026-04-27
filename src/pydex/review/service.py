@@ -6,6 +6,7 @@ import ast
 import ctypes
 import glob
 import os
+import re
 import shlex
 import subprocess
 import tokenize
@@ -64,6 +65,7 @@ _BASE_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
 _VALIDATION_COMMAND_TIMEOUT_SECONDS = 30 * 60
 _VALIDATION_OUTPUT_LIMIT = 4000
 _REVIEWER_ROLES = (
+    "Plan Scope Guard",
     "Solution Architect",
     "Software Engineer",
     "Development Engineer",
@@ -71,6 +73,35 @@ _REVIEWER_ROLES = (
     "Code Optimization Expert",
     "Python Expert",
 )
+_REVIEW_BLOCKING_CLASSIFICATIONS = {"in_scope", "scope_creep", "needs_user_decision"}
+_SCOPE_GUARD_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+_SCOPE_GUARD_STOPWORDS = {
+    "a",
+    "and",
+    "app",
+    "accepted",
+    "behavior",
+    "build",
+    "complete",
+    "deliver",
+    "durable",
+    "encode",
+    "engine",
+    "final",
+    "for",
+    "implement",
+    "native",
+    "packet",
+    "pydex",
+    "repo",
+    "runtime",
+    "service",
+    "ship",
+    "surface",
+    "the",
+    "to",
+    "workflow",
+}
 _SYSTEM_SCOPE_IGNORES = (
     ".codex/**",
     ".codex-memory/**",
@@ -248,7 +279,9 @@ class ReviewWorkflowService:
 
         findings = self._local_findings(prepared)
         in_scope_findings = [
-            finding for finding in findings if finding.classification == "in_scope"
+            finding
+            for finding in findings
+            if finding.classification in _REVIEW_BLOCKING_CLASSIFICATIONS
         ]
         out_of_scope_findings = [
             finding for finding in findings if finding.classification == "out_of_scope"
@@ -591,6 +624,10 @@ class ReviewWorkflowService:
         desired_final_output = context.snapshot.intent.desired_final_output
         if desired_final_output:
             goals.append(f"Preserve the accepted final-output target: {desired_final_output}")
+        goals.append(
+            "Verify the review scope stays inside the accepted plan, intent contract, "
+            "packet boundaries, and allowed write paths."
+        )
         return _dedupe_preserve_order(goals)
 
     def _review_non_goals(self, context: ReviewExecutionContext) -> list[str]:
@@ -606,6 +643,10 @@ class ReviewWorkflowService:
                 )
         non_goals.append("Do not bypass the pre-review validation gate.")
         non_goals.append("Do not stop the loop while in-scope issues remain.")
+        non_goals.append(
+            "Do not accept valuable but unplanned scope creep without a user-approved "
+            "plan revision."
+        )
         return _dedupe_preserve_order(non_goals)
 
     def _scope_statement(
@@ -627,9 +668,9 @@ class ReviewWorkflowService:
 
     def _decision_rule(self) -> str:
         return (
-            "Only issues that affect acceptance criteria, explicit packet guardrails, "
-            "or the required Python-first harness are in scope. Out-of-scope findings do "
-            "not block a clean pass."
+            "Issues that affect acceptance criteria, explicit packet guardrails, "
+            "plan scope, or the required Python-first harness block the pass. "
+            "Out-of-scope findings do not block a clean pass."
         )
 
     def _local_findings(self, prepared: ReviewPrepareReport) -> list[ReviewFinding]:
@@ -732,6 +773,7 @@ class ReviewWorkflowService:
                 [path for path in scope_artifact_paths if _is_source_artifact(path)],
             )
         )
+        findings.extend(_plan_scope_guard_findings(prepared))
         excluded_scopes = [
             entry.removeprefix("Do not widen scope into ")
             for entry in prepared.non_goals
@@ -799,6 +841,10 @@ class ReviewWorkflowService:
                     "Preserve the current bounded review scope instead of widening "
                     "to the full repo."
                 )
+            if role == "Plan Scope Guard" and not role_findings:
+                simplifications.append(
+                    "Keep QA tied to the accepted plan, target packet, and allowed paths."
+                )
             outcomes.append(
                 ReviewerOutcome(
                     role=role,
@@ -825,7 +871,7 @@ class ReviewWorkflowService:
     ) -> str:
         if in_scope_findings:
             return (
-                f"Review pass {prepared.pass_number} found {len(in_scope_findings)} in-scope "
+                f"Review pass {prepared.pass_number} found {len(in_scope_findings)} blocking "
                 f"issue(s) for {prepared.work_id}."
             )
         if out_of_scope_findings:
@@ -1344,6 +1390,102 @@ def _is_source_artifact(relative_path: str) -> bool:
         or relative_path.startswith("docs/")
         or relative_path.startswith("config/")
     )
+
+
+def _plan_scope_guard_findings(prepared: ReviewPrepareReport) -> list[ReviewFinding]:
+    """Detect source artifacts that appear outside the accepted packet intent."""
+
+    if _is_release_signoff_scope(prepared.scope_statement):
+        return []
+    source_paths = [
+        path for path in prepared.target_artifact_paths if _is_source_artifact(path)
+    ]
+    if not source_paths:
+        return []
+
+    tokens = _scope_guard_tokens(prepared)
+    if not tokens:
+        return [
+            ReviewFinding(
+                finding_id="REVIEW-SCOPE-CREEP-001",
+                severity="high",
+                classification="needs_user_decision",
+                title="Reviewed source artifacts lack a concrete accepted packet intent",
+                rationale=(
+                    "QA cannot prove the target source changes are inside scope because "
+                    "the accepted packet does not provide concrete intent tokens."
+                ),
+                recommendation=(
+                    "Clarify the accepted plan before accepting these source changes."
+                ),
+                source_roles=["Plan Scope Guard", "Solution Architect"],
+                artifact_paths=sorted(set(source_paths)),
+            )
+        ]
+    matching_paths = [
+        path for path in source_paths if _path_matches_scope_guard_tokens(path, tokens)
+    ]
+    suspicious_paths = [path for path in source_paths if path not in matching_paths]
+    if not suspicious_paths:
+        return []
+
+    return [
+        ReviewFinding(
+            finding_id="REVIEW-SCOPE-CREEP-001",
+            severity="high",
+            classification="scope_creep",
+            title="Reviewed source artifacts extend beyond the accepted packet scope",
+            rationale=(
+                "QA must reject changes that add behavior, abstractions, dependencies, "
+                "or source surfaces outside the accepted plan unless the user approves a "
+                "plan revision."
+            ),
+            recommendation=(
+                "Remove the out-of-scope source changes from this packet or revise the "
+                "accepted plan before accepting them."
+            ),
+            source_roles=["Plan Scope Guard", "Solution Architect"],
+            artifact_paths=sorted(set(suspicious_paths)),
+        )
+    ]
+
+
+def _is_release_signoff_scope(scope_statement: str | None) -> bool:
+    """Return whether the prepared bundle is the intentionally widened release sign-off."""
+
+    return scope_statement is not None and "repo-level sign-off" in scope_statement
+
+
+def _scope_guard_tokens(prepared: ReviewPrepareReport) -> set[str]:
+    """Return conservative intent tokens for comparing packet scope to source paths."""
+
+    raw_text = " ".join(
+        entry
+        for entry in [
+            prepared.work_id or "",
+            prepared.title or "",
+            prepared.objective or "",
+            prepared.scope_statement or "",
+            *prepared.goals,
+        ]
+        if entry
+    )
+    return {
+        token
+        for token in _SCOPE_GUARD_TOKEN_PATTERN.findall(raw_text.casefold())
+        if len(token) >= 3 and token not in _SCOPE_GUARD_STOPWORDS
+    }
+
+
+def _path_matches_scope_guard_tokens(relative_path: str, tokens: set[str]) -> bool:
+    """Return whether a source path has an intent-bearing token in common."""
+
+    path_tokens = {
+        token
+        for token in _SCOPE_GUARD_TOKEN_PATTERN.findall(relative_path.casefold())
+        if len(token) >= 3 and token not in _SCOPE_GUARD_STOPWORDS
+    }
+    return bool(path_tokens.intersection(tokens))
 
 
 def _python_semantic_findings(

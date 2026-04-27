@@ -333,6 +333,9 @@ def test_template_builders_include_expected_contract() -> None:
     assert "[tool.mypy]" in pyproject
     operator_config = initialize_service_module._build_operator_config()
     assert 'compatibility_bridge_mode: "off"' in operator_config
+    assert "codex_policy:" in operator_config
+    assert "forbid_fast_mode: true" in operator_config
+    assert "model_reasoning_effort: xhigh" in operator_config
     assert "default_scope:" not in operator_config
     assert "user_scope_enabled:" not in operator_config
     logging_yaml = initialize_service_module._build_logging_yaml("sample_app")
@@ -556,6 +559,8 @@ def test_apply_scaffold_updates_existing_repo_for_pydantic_heavy_profile(
         encoding="utf-8"
     )
     assert 'compatibility_bridge_mode: "off"' in normalized_operator_config
+    assert "codex_policy:" in normalized_operator_config
+    assert "release_signoff: qa" in normalized_operator_config
     assert "default_scope:" not in normalized_operator_config
     assert "user_scope_enabled:" not in normalized_operator_config
 
@@ -611,10 +616,10 @@ def test_apply_scaffold_updates_old_generated_smoke_test(helper_repo: Path) -> N
     assert "from sample_app.logging_config import JsonFormatter" in updated_smoke
 
 
-def test_apply_scaffold_creates_missing_pyproject_and_preserves_current_operator_config(
+def test_apply_scaffold_creates_missing_pyproject_and_normalizes_operator_config(
     helper_repo: Path,
 ) -> None:
-    """Scaffolding should create a full baseline when `pyproject.toml` is absent."""
+    """Scaffolding should create a full baseline and refresh legacy operator config."""
 
     (helper_repo / "pyproject.toml").unlink()
     (helper_repo / "config").mkdir(exist_ok=True)
@@ -649,7 +654,10 @@ def test_apply_scaffold_creates_missing_pyproject_and_preserves_current_operator
 
     assert helper_repo / "pyproject.toml" in result.created_files
     assert helper_repo / "src" / "sample_app" / "logging_config.py" in result.created_files
-    assert helper_repo / "config" / "pydex.yaml" in result.preserved_files
+    assert helper_repo / "config" / "pydex.yaml" in result.updated_files
+    operator_config = (helper_repo / "config" / "pydex.yaml").read_text(encoding="utf-8")
+    assert "codex_policy:" in operator_config
+    assert "release_signoff: qa" in operator_config
     assert 'preset = "balanced"' in (helper_repo / "pyproject.toml").read_text(
         encoding="utf-8"
     )
@@ -1807,8 +1815,26 @@ def test_normalize_operator_config_repairs_legacy_falsey_bridge_mode(helper_repo
     assert initialize_service_module._normalize_operator_config(config_path) is False
     normalized_operator_config = config_path.read_text(encoding="utf-8")
     assert 'compatibility_bridge_mode: "off"' in normalized_operator_config
+    assert "codex_policy:" in normalized_operator_config
+    assert "forbid_fast_mode: true" in normalized_operator_config
     assert "default_scope:" not in normalized_operator_config
     assert "user_scope_enabled:" not in normalized_operator_config
+
+
+def test_normalize_operator_config_preserves_inline_codex_policy(helper_repo: Path) -> None:
+    """Inline codex_policy YAML should not receive a duplicate default block."""
+
+    config_path = helper_repo / "config" / "pydex.yaml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        'compatibility_bridge_mode: "off"\ncodex_policy: {forbid_fast_mode: true}\n',
+        encoding="utf-8",
+    )
+
+    assert initialize_service_module._normalize_operator_config(config_path) is False
+    normalized_operator_config = config_path.read_text(encoding="utf-8")
+    assert normalized_operator_config.count("codex_policy:") == 1
+    assert "profiles:" not in normalized_operator_config
 
 
 def test_dependency_group_package_helpers_cover_missing_sections(helper_repo: Path) -> None:

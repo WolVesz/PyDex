@@ -62,6 +62,7 @@ def _packet(
         handoff_target=handoff_target,
         allowed_write_paths=["src/**"],
         forbidden_write_paths=[".pydex/**"],
+        acceptance_criteria=[f"{work_id} is implemented and validated."],
         validation_commands=[
             "uv run pytest",
             "uv run pyright",
@@ -141,4 +142,41 @@ def test_reviewer_flags_parallel_and_roadmap_flow_gaps() -> None:
     assert "PLAN-FLOW-010" in issue_ids
     assert "PLAN-FLOW-020" in issue_ids
     assert "PLAN-PARALLEL-work-010" in issue_ids
+
+
+def test_reviewer_flags_scope_evidence_and_speculative_work() -> None:
+    """Plan review should reject broad scope and vague abstraction packets."""
+
+    packets = [
+        _packet("work-010", handoff_target="pydex initialize"),
+        WorkPacketRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet",
+            work_id="work-020",
+            status="queued",
+            title="Generic abstraction layer",
+            objective="Rewrite the whole repo with a generic abstraction layer.",
+            plan_revision="plan-r1",
+            authoritative_packet=True,
+            dependencies=["work-010"],
+            handoff_target="pydex develop",
+            allowed_write_paths=["**/*"],
+            forbidden_write_paths=[".pydex/**"],
+            validation_commands=[
+                "uv run pytest",
+                "uv run pyright",
+                "uv run ruff check .",
+                "uv run pip-audit .",
+            ],
+        ),
+        _packet("work-030", handoff_target="pydex review", dependencies=["work-020"]),
+    ]
+
+    report = LocalSocraticPlanReviewer().review(intent=_intent(), packets=packets)
+
+    issue_ids = {issue.issue_id for issue in report.issues}
+    assert report.status == "needs_clarification"
+    assert "PLAN-EVIDENCE-work-020" in issue_ids
+    assert "PLAN-SCOPE-work-020" in issue_ids
+    assert "PLAN-SIMPLICITY-work-020" in issue_ids
 

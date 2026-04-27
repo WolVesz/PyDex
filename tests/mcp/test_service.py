@@ -562,10 +562,16 @@ def test_repo_resources_cover_project_and_runtime_layout(
     """Repo resources should expose project metadata and runtime layout details."""
 
     monkeypatch.chdir(mcp_repo)
+    monkeypatch.setenv(
+        "PYDEX_CODEX_CONFIG_PATH",
+        str(mcp_repo / "missing-codex-config.toml"),
+    )
     service = MCPService()
 
     project_payload = _as_dict(service.read_resource("repo-intel", "pydex://repo/project"))
     layout_payload = _as_dict(service.read_resource("repo-intel", "pydex://repo/runtime-layout"))
 
     assert project_payload["next_ready_work_id"] == "work-080-mcp-state-tooling"
+    assert project_payload["codex_policy_status"] == "ready"
+    assert project_payload["codex_policy_workflow_profiles"]["review"] == "qa"
     assert layout_payload["current_root"].endswith(".pydex\\current")

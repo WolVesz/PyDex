@@ -20,6 +20,7 @@ from pydex.cli.runtime import (
     resolve_scope,
     run_setup,
 )
+from pydex.codex_policy.app import app as codex_app
 from pydex.config import (
     BridgeMode,
     LoadedOperatorSettings,
@@ -45,6 +46,7 @@ initialize_app = typer.Typer(help="Inspect or apply the Python-first initialize 
 develop_app = typer.Typer(help="Inspect or execute the native develop workflow.")
 team_app = typer.Typer(help="Inspect or provision conservative packet-based worker waves.")
 app.add_typer(config_app, name="config")
+app.add_typer(codex_app, name="codex")
 app.add_typer(plan_app, name="plan")
 app.add_typer(initialize_app, name="initialize")
 app.add_typer(develop_app, name="develop")

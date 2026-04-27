@@ -11,12 +11,180 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from pydex.paths import find_project_root
 
 type OperatorScope = Literal["project", "user"]
 type BridgeMode = Literal["off", "import", "export"]
+type CodexPolicyProfileName = Literal["planning", "qa", "develop"]
+type CodexWorkflowName = Literal[
+    "plan",
+    "plan_review",
+    "team",
+    "merge",
+    "review",
+    "recursive_qa",
+    "release_signoff",
+    "initialize",
+    "develop",
+]
+type CodexReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+
+
+class CodexPolicyProfile(BaseModel):
+    """Model and reasoning settings for one PyDex workflow class."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1)
+    model_reasoning_effort: CodexReasoningEffort
+    plan_mode_reasoning_effort: CodexReasoningEffort | None = None
+
+
+def _default_codex_policy_profiles() -> dict[CodexPolicyProfileName, CodexPolicyProfile]:
+    """Return the project-default Codex profile map."""
+
+    return {
+        "planning": CodexPolicyProfile(
+            model="gpt-5.5",
+            model_reasoning_effort="xhigh",
+            plan_mode_reasoning_effort="xhigh",
+        ),
+        "qa": CodexPolicyProfile(
+            model="gpt-5.5",
+            model_reasoning_effort="xhigh",
+        ),
+        "develop": CodexPolicyProfile(
+            model="gpt-5.5",
+            model_reasoning_effort="medium",
+        ),
+    }
+
+
+def _default_codex_workflow_profiles() -> dict[CodexWorkflowName, CodexPolicyProfileName]:
+    """Return the default workflow-to-Codex-profile mapping."""
+
+    return {
+        "plan": "planning",
+        "plan_review": "planning",
+        "team": "planning",
+        "merge": "planning",
+        "review": "qa",
+        "recursive_qa": "qa",
+        "release_signoff": "qa",
+        "initialize": "develop",
+        "develop": "develop",
+    }
+
+
+def _profile_defaults_as_dict() -> dict[str, dict[str, object]]:
+    """Return profile defaults in raw form for YAML merge validation."""
+
+    return {
+        name: profile.model_dump(exclude_none=True)
+        for name, profile in _default_codex_policy_profiles().items()
+    }
+
+
+class CodexPolicySettings(BaseModel):
+    """Repo-owned policy for Codex model, reasoning, and Fast-mode posture."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    forbid_fast_mode: bool = True
+    profiles: dict[CodexPolicyProfileName, CodexPolicyProfile] = Field(
+        default_factory=_default_codex_policy_profiles
+    )
+    workflow_profiles: dict[CodexWorkflowName, CodexPolicyProfileName] = Field(
+        default_factory=_default_codex_workflow_profiles
+    )
+
+    @field_validator("forbid_fast_mode")
+    @classmethod
+    def _require_fast_mode_forbidden(cls, value: bool) -> bool:
+        """Keep Fast mode disallowed as a non-overridable project invariant."""
+
+        if value is not True:
+            raise ValueError("codex_policy.forbid_fast_mode must remain true.")
+        return value
+
+    @field_validator("profiles", mode="before")
+    @classmethod
+    def _merge_profile_defaults(cls, value: object) -> object:
+        """Allow project YAML to override only the profile keys it needs."""
+
+        defaults = _profile_defaults_as_dict()
+        if value is None:
+            return defaults
+        if not isinstance(value, dict):
+            return value
+        merged: dict[str, object] = {
+            key: dict(default) for key, default in defaults.items()
+        }
+        raw_profiles = cast(dict[object, object], value)
+        for raw_key, raw_profile in raw_profiles.items():
+            key = str(raw_key)
+            if key in defaults and isinstance(raw_profile, dict):
+                profile_data = dict(defaults[key])
+                profile_data.update(
+                    {
+                        str(profile_key): profile_value
+                        for profile_key, profile_value in cast(
+                            dict[object, object],
+                            raw_profile,
+                        ).items()
+                    }
+                )
+                merged[key] = profile_data
+                continue
+            merged[key] = raw_profile
+        return merged
+
+    @field_validator("workflow_profiles", mode="before")
+    @classmethod
+    def _merge_workflow_defaults(cls, value: object) -> object:
+        """Allow project YAML to override only selected workflow mappings."""
+
+        defaults = _default_codex_workflow_profiles()
+        if value is None:
+            return defaults
+        if not isinstance(value, dict):
+            return value
+        merged: dict[str, object] = {
+            str(workflow): profile for workflow, profile in defaults.items()
+        }
+        for raw_key, raw_profile_name in cast(dict[object, object], value).items():
+            merged[str(raw_key)] = raw_profile_name
+        return merged
+
+    @model_validator(mode="after")
+    def _require_default_entries(self) -> CodexPolicySettings:
+        """Keep every shipped workflow and profile resolvable."""
+
+        missing_profiles = [
+            name for name in _default_codex_policy_profiles() if name not in self.profiles
+        ]
+        if missing_profiles:
+            message = "codex_policy.profiles is missing required profiles: "
+            raise ValueError(message + ", ".join(missing_profiles))
+        missing_workflows = [
+            name
+            for name in _default_codex_workflow_profiles()
+            if name not in self.workflow_profiles
+        ]
+        if missing_workflows:
+            message = "codex_policy.workflow_profiles is missing required workflows: "
+            raise ValueError(message + ", ".join(missing_workflows))
+        missing_targets = [
+            f"{workflow}->{profile}"
+            for workflow, profile in self.workflow_profiles.items()
+            if profile not in self.profiles
+        ]
+        if missing_targets:
+            message = "codex_policy.workflow_profiles references unknown profiles: "
+            raise ValueError(message + ", ".join(missing_targets))
+        return self
 
 
 class OperatorSettings(BaseModel):
@@ -27,6 +195,7 @@ class OperatorSettings(BaseModel):
     compatibility_bridge_mode: BridgeMode = "off"
     launch_default_command: list[str] = Field(default_factory=lambda: ["status"])
     logging_profile: Literal["dev", "prod"] = "dev"
+    codex_policy: CodexPolicySettings = Field(default_factory=CodexPolicySettings)
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ PyDex exposes two project-local, read-mostly MCP surfaces for the active reposit
   - `snapshot` and `work_packet` tools
 - `repo-intel`
   - project and runtime layout
+  - Codex policy status and workflow-profile mapping
   - latest repo-map entities
   - aggregated harness summary
   - `repo_entities` and `harness_summary` tools
@@ -47,4 +48,5 @@ If canonical runtime state is missing or malformed, requests fail closed with pr
 - The MCP layer is read-mostly by design.
 - Installation only writes the explicit project-local server config and its own install-state manifest.
 - Server responses derive from canonical state and the repo map at request time.
+- `pydex://repo/project` includes Codex policy status and blocked Fast-mode reasons.
 - PyDex does not create a second planning, progress, or repo-intel store for these surfaces.

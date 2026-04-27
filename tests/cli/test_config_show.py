@@ -30,6 +30,10 @@ def test_config_show_reads_project_yaml(
         encoding="utf-8",
     )
     monkeypatch.chdir(project_repo)
+    monkeypatch.setenv(
+        "PYDEX_CODEX_CONFIG_PATH",
+        str(project_repo / "missing-codex-config.toml"),
+    )
 
     result = CliRunner().invoke(app, ["config", "show", "--json"])
 
@@ -39,6 +43,10 @@ def test_config_show_reads_project_yaml(
     assert payload["compatibility_bridge_mode"] == "import"
     assert payload["launch_default_command"] == ["doctor"]
     assert payload["logging_profile"] == "prod"
+    assert payload["codex_policy_status"] == "ready"
+    assert payload["codex_policy"]["profiles"]["planning"]["model_reasoning_effort"] == "xhigh"
+    assert payload["codex_policy"]["profiles"]["qa"]["model_reasoning_effort"] == "xhigh"
+    assert payload["codex_policy"]["profiles"]["develop"]["model_reasoning_effort"] == "medium"
     assert "default_scope" not in payload
     assert "user_scope_enabled" not in payload
 
@@ -54,6 +62,10 @@ def test_config_show_prefers_environment_over_yaml(
         encoding="utf-8",
     )
     monkeypatch.chdir(project_repo)
+    monkeypatch.setenv(
+        "PYDEX_CODEX_CONFIG_PATH",
+        str(project_repo / "missing-codex-config.toml"),
+    )
     monkeypatch.setenv("PYDEX_LOGGING_PROFILE", "prod")
 
     result = CliRunner().invoke(app, ["config", "show", "--json"])
@@ -74,6 +86,10 @@ def test_config_show_reports_malformed_yaml_cleanly(
         encoding="utf-8",
     )
     monkeypatch.chdir(project_repo)
+    monkeypatch.setenv(
+        "PYDEX_CODEX_CONFIG_PATH",
+        str(project_repo / "missing-codex-config.toml"),
+    )
 
     result = CliRunner().invoke(app, ["config", "show", "--json"])
 

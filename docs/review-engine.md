@@ -31,6 +31,12 @@
   - its done dependency chain
   - concrete files inside the project root only
   - allowed packet scope minus forbidden packet scope
+- Every review pass includes a plan scope guard:
+  - `in_scope` findings block when they affect packet acceptance, guardrails, or validation
+  - `scope_creep` findings block when reviewed changes add unplanned behavior, abstractions,
+    dependencies, files, or policy outside the accepted plan
+  - `needs_user_decision` findings block when a change may be valuable but needs plan revision
+    before acceptance
 - Repo-level release sign-off widens the terminal review packet into:
   - the full completed authoritative packet set in the accepted plan
   - the terminal target packet itself
@@ -42,6 +48,7 @@
   - missing tests for source-bearing review scopes
   - missing docs for source-bearing review scopes
   - missing Python-first harness markers
+  - source artifacts that drift beyond the accepted packet intent and allowed path scope
   - missing module docstrings in reviewed Python source
   - missing docstrings on reviewed public Python symbols
   - bare `except:` handlers in reviewed Python source

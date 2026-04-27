@@ -11,7 +11,12 @@ type ReviewInspectStatus = Literal["ready", "blocked"]
 type ReviewPrepareStatus = Literal["ready", "blocked"]
 type ReviewRunStatus = Literal["clean", "needs_fixes", "blocked"]
 type FindingSeverity = Literal["high", "medium", "low"]
-type FindingClassification = Literal["in_scope", "out_of_scope"]
+type FindingClassification = Literal[
+    "in_scope",
+    "out_of_scope",
+    "scope_creep",
+    "needs_user_decision",
+]
 
 
 def _empty_list() -> list[str]:

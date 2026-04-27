@@ -24,11 +24,16 @@ def test_doctor_setup_status_resume_and_config_plain_output(
 
     codex_memory_fixture(project_repo)
     monkeypatch.chdir(project_repo)
+    monkeypatch.setenv(
+        "PYDEX_CODEX_CONFIG_PATH",
+        str(project_repo / "missing-codex-config.toml"),
+    )
     runner = CliRunner()
 
     doctor_result = runner.invoke(app, ["doctor"])
     assert doctor_result.exit_code == 0
     assert "project_root=" in doctor_result.stdout
+    assert "codex_policy_status=ready" in doctor_result.stdout
 
     setup_result = runner.invoke(app, ["setup", "--compatibility-bridge", "import"])
     assert setup_result.exit_code == 0
@@ -45,6 +50,7 @@ def test_doctor_setup_status_resume_and_config_plain_output(
     config_result = runner.invoke(app, ["config", "show"])
     assert config_result.exit_code == 0
     assert "compatibility_bridge_mode=off" in config_result.stdout
+    assert "codex_policy_status=ready" in config_result.stdout
 
 
 def test_status_and_resume_report_blockers_in_plain_text(

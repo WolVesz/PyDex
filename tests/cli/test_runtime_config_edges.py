@@ -63,6 +63,96 @@ def test_config_loader_normalizes_legacy_false_bridge_mode(
     assert loaded.settings.compatibility_bridge_mode == "off"
 
 
+def test_config_loader_merges_codex_policy_overrides(
+    project_repo: Path,
+) -> None:
+    """Project YAML may override selected Codex policy profile values."""
+
+    (project_repo / "config" / "pydex.yaml").write_text(
+        "\n".join(
+            [
+                "codex_policy:",
+                "  profiles:",
+                "    develop:",
+                "      model_reasoning_effort: high",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_operator_settings(project_repo)
+
+    assert loaded.settings.codex_policy.profiles["planning"].model == "gpt-5.5"
+    assert loaded.settings.codex_policy.profiles["planning"].model_reasoning_effort == "xhigh"
+    assert loaded.settings.codex_policy.profiles["develop"].model_reasoning_effort == "high"
+    assert loaded.settings.codex_policy.workflow_profiles["plan"] == "planning"
+    assert loaded.settings.codex_policy.workflow_profiles["release_signoff"] == "qa"
+
+
+def test_config_loader_rejects_invalid_codex_policy_profile(
+    project_repo: Path,
+) -> None:
+    """Unknown Codex policy profiles should fail config validation."""
+
+    (project_repo / "config" / "pydex.yaml").write_text(
+        "\n".join(
+            [
+                "codex_policy:",
+                "  workflow_profiles:",
+                "    plan: missing",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"planning.*qa.*develop"):
+        load_operator_settings(project_repo)
+
+
+def test_config_loader_rejects_invalid_reasoning_effort(
+    project_repo: Path,
+) -> None:
+    """Codex reasoning effort values should stay within the supported literals."""
+
+    (project_repo / "config" / "pydex.yaml").write_text(
+        "\n".join(
+            [
+                "codex_policy:",
+                "  profiles:",
+                "    qa:",
+                "      model_reasoning_effort: fastest",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="model_reasoning_effort"):
+        load_operator_settings(project_repo)
+
+
+def test_config_loader_rejects_fast_mode_policy_override(
+    project_repo: Path,
+) -> None:
+    """Fast mode must remain forbidden by project policy."""
+
+    (project_repo / "config" / "pydex.yaml").write_text(
+        "\n".join(
+            [
+                "codex_policy:",
+                "  forbid_fast_mode: false",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="forbid_fast_mode"):
+        load_operator_settings(project_repo)
+
+
 def test_config_loader_rejects_invalid_launch_default_command_env_json(
     project_repo: Path,
     monkeypatch: pytest.MonkeyPatch,

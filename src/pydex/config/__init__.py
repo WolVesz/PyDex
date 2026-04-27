@@ -2,6 +2,11 @@
 
 from pydex.config.settings import (
     BridgeMode,
+    CodexPolicyProfile,
+    CodexPolicyProfileName,
+    CodexPolicySettings,
+    CodexReasoningEffort,
+    CodexWorkflowName,
     LoadedOperatorSettings,
     OperatorScope,
     OperatorSettings,
@@ -10,6 +15,11 @@ from pydex.config.settings import (
 
 __all__ = [
     "BridgeMode",
+    "CodexPolicyProfile",
+    "CodexPolicyProfileName",
+    "CodexPolicySettings",
+    "CodexReasoningEffort",
+    "CodexWorkflowName",
     "LoadedOperatorSettings",
     "OperatorScope",
     "OperatorSettings",

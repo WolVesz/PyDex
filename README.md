@@ -107,6 +107,7 @@ Check the repo at any point:
 .\.venv\Scripts\pydex status --json
 .\.venv\Scripts\pydex resume --json
 .\.venv\Scripts\pydex config show --json
+.\.venv\Scripts\pydex codex policy inspect --json
 ```
 
 ## Planning
@@ -135,6 +136,8 @@ Useful planning commands:
 
 PyDex treats the current accepted plan as authoritative. If a new request does not fit the active
 roadmap, planning blocks instead of silently replacing the work direction.
+Plan review also flags root-wide packet scope, speculative abstractions, broad rewrites, and
+missing validation or acceptance evidence before packets lock.
 
 ## Initialize
 
@@ -203,10 +206,25 @@ needs-fixes outcomes.
 
 When a project has `[tool.pyplexity]`, review requires the PyPlexity validation command for a clean
 pass.
+Every review pass also checks for scope creep against the accepted plan, intent contract, packet
+boundaries, and allowed write paths.
 
 See [docs/review-engine.md](docs/review-engine.md).
 
 ## Advanced Features
+
+Codex policy inspection:
+
+```powershell
+.\.venv\Scripts\pydex codex policy inspect --json
+.\.venv\Scripts\pydex codex policy render --profile planning
+.\.venv\Scripts\pydex codex policy render --profile qa
+.\.venv\Scripts\pydex codex policy render --profile develop
+```
+
+The project policy forbids Fast mode, defines planning and QA workflow profiles as `gpt-5.5`
+with `xhigh` reasoning, and defines initialize/develop as `gpt-5.5` with `medium` reasoning.
+PyDex reports global Codex settings violations read-only; it does not edit user Codex config.
 
 Team/worktree orchestration:
 
