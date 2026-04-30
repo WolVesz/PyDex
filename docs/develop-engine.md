@@ -60,6 +60,8 @@ the latest progress state.
   before it records the final `done` state.
 - If validation fails during completion, PyDex records a blocked status instead of claiming the
   packet is done.
+- `validate` and `complete` use validation evidence reuse by default. Operators can force a fresh
+  run with `--no-reuse` and can ask PyDex to describe reuse decisions with `--explain-reuse`.
 - If `inspect` or `validate` explicitly target a completed packet, PyDex fails closed instead of
   presenting that packet as actionable.
 - If `decision` hits a guardrail, PyDex returns the same blocked report shape as the other develop
@@ -69,6 +71,17 @@ the latest progress state.
 - PyPlexity validation is reported as `quality_gate`. Exit code `1` blocks as a quality failure;
   exit code `2` blocks as a config/runtime failure. When it runs, PyDex notes the JSON artifact at
   `.pydex/artifacts/pyplexity.json`.
+- When a packet has a readiness contract, completion requires mapped readiness evidence. A
+  prototype packet is blocked if the completion summary tries to call it QA-ready or
+  production-ready.
+
+## Evidence Reuse
+
+The develop engine records every validation command in `.pydex/state/validation-ledger.jsonl`.
+Successful evidence can be reused only when the current command, environment fingerprint, packet
+scope, and relevant project files still match. Reused validation is reported explicitly in command
+results and done evidence. Incomplete fingerprints, changed source/config/lock files, failed
+records, or weaker validation tiers require a fresh run.
 
 ## Current Packet Contract
 

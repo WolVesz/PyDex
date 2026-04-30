@@ -574,4 +574,12 @@ def test_repo_resources_cover_project_and_runtime_layout(
     assert project_payload["next_ready_work_id"] == "work-080-mcp-state-tooling"
     assert project_payload["codex_policy_status"] == "ready"
     assert project_payload["codex_policy_workflow_profiles"]["review"] == "qa"
+    assert {
+        "evidence_ready",
+        "missing_evidence",
+        "stale_evidence",
+        "reusable_evidence",
+    } <= project_payload.keys()
+    assert project_payload["evidence_ready"] is False
+    assert project_payload["missing_evidence"] > 0
     assert layout_payload["current_root"].endswith(".pydex\\current")

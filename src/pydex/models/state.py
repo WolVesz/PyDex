@@ -70,6 +70,12 @@ class DecisionRecord(LedgerModel):
     anti_goals: list[str] = Field(default_factory=_empty_string_list)
     success_criteria: list[str] = Field(default_factory=_empty_string_list)
     quality_bar: str | None = None
+    target_users: list[str] = Field(default_factory=_empty_string_list)
+    primary_workflows: list[str] = Field(default_factory=_empty_string_list)
+    failure_modes: list[str] = Field(default_factory=_empty_string_list)
+    validation_expectations: list[str] = Field(default_factory=_empty_string_list)
+    architecture_assumptions: list[str] = Field(default_factory=_empty_string_list)
+    autonomy_boundaries: list[str] = Field(default_factory=_empty_string_list)
     acceptable_tradeoffs: list[str] = Field(default_factory=_empty_string_list)
     unacceptable_tradeoffs: list[str] = Field(default_factory=_empty_string_list)
     scope_constraints: list[str] = Field(default_factory=_empty_string_list)
@@ -77,6 +83,8 @@ class DecisionRecord(LedgerModel):
     qa_scope_input: str | None = None
     accepted_defaults: list[str] = Field(default_factory=_empty_string_list)
     open_questions: list[str] = Field(default_factory=_empty_string_list)
+    material_open_questions: list[str] = Field(default_factory=_empty_string_list)
+    readiness_posture: str | None = None
     assumptions: list[str] = Field(default_factory=_empty_string_list)
     confidence: float | None = None
 
@@ -93,6 +101,70 @@ class RepoMapRecord(LedgerModel):
     invariants: list[str] = Field(default_factory=_empty_string_list)
     known_files: list[str] = Field(default_factory=_empty_string_list)
     planned_surfaces: list[str] = Field(default_factory=_empty_string_list)
+
+
+type ProductSurface = Literal["cli", "api", "ui", "data", "ml", "docs"]
+type ProductionTier = Literal["prototype", "qa_ready", "production_ready"]
+type ValidationTier = Literal["targeted", "packet", "baseline", "full", "release"]
+type ValidationEvidenceStatus = Literal["passed", "failed", "blocked", "reused"]
+
+
+def _empty_product_surfaces() -> list[ProductSurface]:
+    """Return an empty product-surface list with a concrete type."""
+
+    return []
+
+
+def _empty_journey_list() -> list[UserJourneySpec]:
+    """Return an empty user-journey list with a concrete type."""
+
+    return []
+
+
+def _empty_evidence_spec_list() -> list[AcceptanceEvidenceSpec]:
+    """Return an empty evidence-spec list with a concrete type."""
+
+    return []
+
+
+class UserJourneySpec(BaseModel):
+    """Observable user journey that must be proven before readiness claims."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    journey_id: str
+    actor: str
+    goal: str
+    steps: list[str] = Field(default_factory=_empty_string_list)
+    expected_outcome: str
+    evidence_refs: list[str] = Field(default_factory=_empty_string_list)
+
+
+class AcceptanceEvidenceSpec(BaseModel):
+    """Evidence requirement mapped to validation commands or concrete artifacts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str
+    requirement: str
+    validation_commands: list[str] = Field(default_factory=_empty_string_list)
+    artifact_paths: list[str] = Field(default_factory=_empty_string_list)
+
+
+class ReadinessContract(BaseModel):
+    """Product-readiness proof contract for one executable packet."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    production_tier: ProductionTier = "prototype"
+    product_surfaces: list[ProductSurface] = Field(default_factory=_empty_product_surfaces)
+    target_users: list[str] = Field(default_factory=_empty_string_list)
+    journeys: list[UserJourneySpec] = Field(default_factory=_empty_journey_list)
+    evidence_requirements: list[AcceptanceEvidenceSpec] = Field(
+        default_factory=_empty_evidence_spec_list
+    )
+    failure_modes: list[str] = Field(default_factory=_empty_string_list)
+    notes: list[str] = Field(default_factory=_empty_string_list)
 
 
 class WorkPacketRecord(LedgerModel):
@@ -125,6 +197,7 @@ class WorkPacketRecord(LedgerModel):
     supported_imperatives: list[str] = Field(default_factory=_empty_string_list)
     intent_refs: list[str] = Field(default_factory=_empty_string_list)
     done_evidence: list[str] = Field(default_factory=_empty_string_list)
+    readiness_contract: ReadinessContract | None = None
 
 
 class WorkStatusRecord(LedgerModel):
@@ -155,6 +228,7 @@ class WorkPacketUpdateRecord(LedgerModel):
     allowed_write_paths: list[str] = Field(default_factory=_empty_string_list)
     forbidden_write_paths: list[str] = Field(default_factory=_empty_string_list)
     validation_commands: list[str] = Field(default_factory=_empty_string_list)
+    readiness_contract: ReadinessContract | None = None
     superseded_by: list[str] = Field(default_factory=_empty_string_list)
 
 
@@ -180,6 +254,30 @@ class EventLedgerRecord(LedgerModel):
     event: str
     status: str | None = None
     summary: str | None = None
+
+
+class ValidationEvidenceRecord(LedgerModel):
+    """Append-only validation evidence row used for reuse and readiness proof."""
+
+    record_type: Literal["validation_evidence"]
+    evidence_id: str
+    work_id: str | None = None
+    plan_revision: str | None = None
+    tier: ValidationTier
+    command_name: str
+    display: str
+    argv: list[str] = Field(default_factory=_empty_string_list)
+    cwd: str
+    returncode: int
+    status: ValidationEvidenceStatus
+    duration_seconds: float = 0.0
+    fingerprint: str
+    stdout_digest: str
+    stderr_digest: str
+    allowed_write_paths: list[str] = Field(default_factory=_empty_string_list)
+    forbidden_write_paths: list[str] = Field(default_factory=_empty_string_list)
+    artifact_paths: list[str] = Field(default_factory=_empty_string_list)
+    reused_from_evidence_id: str | None = None
 
 
 class WorktreeRecord(LedgerModel):
@@ -223,6 +321,16 @@ class CurrentIntentView(BaseModel):
     target_outcome: str | None = None
     desired_final_output: str | None = None
     purpose: str | None = None
+    target_users: list[str] = Field(default_factory=_empty_string_list)
+    primary_workflows: list[str] = Field(default_factory=_empty_string_list)
+    failure_modes: list[str] = Field(default_factory=_empty_string_list)
+    validation_expectations: list[str] = Field(default_factory=_empty_string_list)
+    architecture_assumptions: list[str] = Field(default_factory=_empty_string_list)
+    autonomy_boundaries: list[str] = Field(default_factory=_empty_string_list)
+    qa_scope_input: str | None = None
+    material_open_questions: list[str] = Field(default_factory=_empty_string_list)
+    material_open_questions_recorded: bool = False
+    readiness_posture: str | None = None
     accepted_defaults: list[str] = Field(default_factory=_empty_string_list)
     open_questions: list[str] = Field(default_factory=_empty_string_list)
     assumptions: list[str] = Field(default_factory=_empty_string_list)

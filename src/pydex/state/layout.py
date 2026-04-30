@@ -15,6 +15,7 @@ CANONICAL_LEDGER_FILES: dict[str, str] = {
     "worktree-ledger": "worktree-ledger.jsonl",
     "integration-ledger": "integration-ledger.jsonl",
     "notification-ledger": "notification-ledger.jsonl",
+    "validation-ledger": "validation-ledger.jsonl",
 }
 
 CURRENT_VIEW_FILES: dict[str, str] = {

@@ -106,6 +106,18 @@ def _seed_develop_cli_runtime(project_root: Path) -> None:
                         anti_goals=["Do not widen scope."],
                         success_criteria=["The harness passes."],
                         quality_bar="High",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator executes a packet and records durable progress."
+                        ],
+                        failure_modes=["Ambiguous packet authority blocks execution."],
+                        validation_expectations=["Focused develop tests and baseline checks pass."],
+                        architecture_assumptions=[
+                            "Keep develop state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening packet scope or product surfaces."
+                        ],
                         acceptable_tradeoffs=["Prefer explicit code."],
                         unacceptable_tradeoffs=["Do not sacrifice correctness."],
                         scope_constraints=["Keep the repo project-scoped."],
@@ -113,6 +125,8 @@ def _seed_develop_cli_runtime(project_root: Path) -> None:
                         qa_scope_input="Ship the develop workflow.",
                         accepted_defaults=["Use uv."],
                         open_questions=[],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.92,
                     )
                 ],
@@ -451,6 +465,34 @@ def test_develop_block_real_cli_path_records_blocked_state(
     assert payload["blocked_reasons"] == ["Need a user decision."]
 
 
+def test_develop_block_blocks_fast_mode_policy(
+    develop_cli_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop block should not mutate state when Codex Fast mode is configured."""
+
+    _seed_develop_cli_runtime(develop_cli_repo)
+    codex_config = develop_cli_repo / "codex-config.toml"
+    codex_config.write_text('service_tier = "fast"\n', encoding="utf-8")
+    monkeypatch.setenv("PYDEX_CODEX_CONFIG_PATH", str(codex_config))
+    monkeypatch.chdir(develop_cli_repo)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "develop",
+            "block",
+            "--summary",
+            "Blocked on a missing answer.",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Codex policy blocks this workflow" in result.stderr
+    assert "service_tier selects fast" in result.stderr
+
+
 def test_develop_block_rejects_completed_packet(
     develop_cli_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -520,6 +562,38 @@ def test_develop_decision_real_cli_path_records_decision(
     payload = json.loads(result.stdout)
     assert payload["status"] == "recorded"
     assert payload["kind"] == "architecture"
+
+
+def test_develop_decision_blocks_fast_mode_policy(
+    develop_cli_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop decision should not record state when Codex Fast mode is configured."""
+
+    _seed_develop_cli_runtime(develop_cli_repo)
+    codex_config = develop_cli_repo / "codex-config.toml"
+    codex_config.write_text('service_tier = "fast"\n', encoding="utf-8")
+    monkeypatch.setenv("PYDEX_CODEX_CONFIG_PATH", str(codex_config))
+    monkeypatch.chdir(develop_cli_repo)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "develop",
+            "decision",
+            "--kind",
+            "architecture",
+            "--summary",
+            "Keep the develop engine serial by default.",
+            "--rationale",
+            "Packet execution semantics should stabilize in one lane first.",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Codex policy blocks this workflow" in result.stderr
+    assert "service_tier selects fast" in result.stderr
 
 
 def test_develop_decision_rejects_noncurrent_explicit_packet(

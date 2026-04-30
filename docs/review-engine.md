@@ -49,6 +49,10 @@
   - missing docs for source-bearing review scopes
   - missing Python-first harness markers
   - source artifacts that drift beyond the accepted packet intent and allowed path scope
+  - missing or stale readiness evidence for QA-ready and production-ready packets
+  - UI readiness without project-provided journey evidence
+  - user-facing error or recovery claims without mapped proof
+  - required visual evidence that is absent from the prepared review scope
   - missing module docstrings in reviewed Python source
   - missing docstrings on reviewed public Python symbols
   - bare `except:` handlers in reviewed Python source
@@ -68,3 +72,8 @@
 - Recursive multi-agent QA still remains the higher-order external quality gate for major implementation work.
 - `.pydex/review/latest-pass.json` is packet-scoped and may reflect a later targeted blocked recheck.
 - `.pydex/review/latest-release-pass.json` preserves the latest clean repo-level sign-off for the terminal review-handoff packet and the completed authoritative packet set in the accepted plan.
+- `prepare` and `run` reuse validation evidence by default when the fingerprint still matches.
+  `--no-reuse` forces fresh validation, and `--explain-reuse` adds reuse reasoning to the report.
+- Review treats scope creep as a QA failure, not a harmless note. If a change adds behavior,
+  abstractions, dependencies, files, or policy outside the accepted plan, the plan must be revised
+  before review can accept it.

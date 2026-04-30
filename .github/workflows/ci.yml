@@ -44,25 +44,30 @@ jobs:
       - name: Tests
         run: >
           uv run pytest
-          tests/cli
-          tests/workflows/initialize
-          tests/workflows/develop
-          tests/review
-          tests/test_toolchain.py
-          tests/docs
-          tests/test_paths.py
-          tests/state/test_layout.py
-          tests/test_release_contracts.py
+          tests
+          --ignore=tests/e2e
           --cov-reset
+          --cov=src/pydex/assets
           --cov=src/pydex/cli
+          --cov=src/pydex/codex_policy
           --cov=src/pydex/config
+          --cov=src/pydex/evidence
+          --cov=src/pydex/hooks
           --cov=src/pydex/initialize
+          --cov=src/pydex/integration
+          --cov=src/pydex/mcp
+          --cov=src/pydex/models
+          --cov=src/pydex/notifications
+          --cov=src/pydex/orchestration
           --cov=pydex.paths
+          --cov=pydex.readiness
           --cov=src/pydex/review
           --cov=src/pydex/state
           --cov=pydex.toolchain
           --cov=src/pydex/workflows/develop
           --cov=src/pydex/workflows/initialize
+          --cov=src/pydex/workflows/plan
+          --cov=src/pydex/worktrees
           --cov-report=term-missing
           --cov-fail-under=90
           -q

@@ -8,6 +8,10 @@ import uuid
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
+pytestmark = pytest.mark.slow
+
 EXTENSION_PROOF_TIMEOUT_SECONDS = 45 * 60
 
 
@@ -79,35 +83,71 @@ def _command_names(result: dict[str, object]) -> list[str]:
     ]
 
 
-def _extension_proof_summary(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return the stable portions of an extension proof payload."""
+def _assert_public_command_summaries(commands: object) -> None:
+    """Assert public proof commands expose only stable command facts."""
 
-    results: list[dict[str, Any]] = []
-    for result in cast(list[dict[str, Any]], payload["results"]):
-        workflow_statuses = cast(dict[str, Any], result.get("workflow_statuses", {}))
-        initialize_apply = cast(dict[str, Any], workflow_statuses.get("initialize_apply", {}))
-        review_run = cast(dict[str, Any], workflow_statuses.get("review_run", {}))
-        current_work = cast(dict[str, Any], result.get("current_views", {}).get("work", {}))
-        results.append(
-            {
-                "scenario": result["scenario"],
-                "proof_depth": result["proof_depth"],
-                "success": result["success"],
-                "command_names": _command_names(result),
-                "proof_notes": result["proof_notes"],
-                "next_ready_work_id": initialize_apply.get("next_ready_work_id"),
-                "review_status": review_run.get("status"),
-                "current_next_ready": current_work.get("next_ready_work_id"),
-            }
-        )
-    return {
-        "scenario": payload["scenario"],
-        "success": payload["success"],
-        "suite_command_names": _names_from_commands(
-            cast(list[dict[str, object]], payload["commands"])
-        ),
-        "results": results,
-    }
+    assert isinstance(commands, list)
+    for command in cast(list[dict[str, object]], commands):
+        assert set(command) == {"name", "returncode"}
+        assert isinstance(command["name"], str)
+        assert isinstance(command["returncode"], int)
+
+
+def _assert_public_setup_contracts(contracts: object) -> None:
+    """Assert setup contract summaries stay sanitized and stable."""
+
+    assert isinstance(contracts, list)
+    for contract in cast(list[dict[str, object]], contracts):
+        assert set(contract) == {
+            "status",
+            "toolchain_status",
+            "uv_command_present",
+            "blocked_reasons",
+            "toolchain_actions",
+        }
+        assert contract["status"] in {"ready", "blocked"}
+        assert isinstance(contract["uv_command_present"], bool)
+        assert isinstance(contract["blocked_reasons"], list)
+        for action in cast(list[dict[str, object]], contract["toolchain_actions"]):
+            assert set(action) == {"name", "display", "returncode"}
+
+
+def _assert_public_workflow_statuses(statuses: object) -> None:
+    """Assert workflow summaries do not leak raw process details."""
+
+    assert isinstance(statuses, dict)
+    for status in cast(dict[str, dict[str, object]], statuses).values():
+        for key in ("repo_root", "wheel_path", "stdout", "stderr", "argv", "cwd"):
+            assert key not in status
+        validation_results = status.get("validation_results")
+        if isinstance(validation_results, list):
+            for result in cast(list[dict[str, object]], validation_results):
+                assert set(result) == {"name", "display", "returncode"}
+        toolchain_results = status.get("toolchain_results")
+        if isinstance(toolchain_results, list):
+            for result in cast(list[dict[str, object]], toolchain_results):
+                assert set(result) == {"name", "display", "returncode"}
+
+
+def _assert_public_extension_proof_payload(payload: dict[str, Any]) -> None:
+    """Assert generated extension summaries replace the old repo-carried fixture."""
+
+    assert payload["schema_version"] == 1
+    assert payload["scenario"] == "all"
+    assert payload["success"] is True
+    for key in ("repo_root", "wheel_path", "suite_commands", "parsed_reports"):
+        assert key not in payload
+    serialized = json.dumps(payload)
+    for key in ("repo_root", "wheel_path", "stdout", "stderr", "argv", "cwd"):
+        assert f'"{key}"' not in serialized
+    _assert_public_command_summaries(payload["commands"])
+    results = cast(list[dict[str, Any]], payload["results"])
+    assert {result["scenario"] for result in results} == {"api", "data", "ml"}
+    assert all(result["success"] is True for result in results)
+    for result in results:
+        _assert_public_command_summaries(result["commands"])
+        _assert_public_setup_contracts(result["setup_contracts"])
+        _assert_public_workflow_statuses(result["workflow_statuses"])
 
 
 def _assert_no_unexpected_warning_markers(payload: dict[str, Any]) -> None:
@@ -283,12 +323,4 @@ def test_extension_surface_proof_passes_all_profiles(tmp_path: Path) -> None:
         "planning and initialize posture" in note
         for note in cast(list[str], ml_result["proof_notes"])
     )
-    committed = cast(
-        dict[str, Any],
-        json.loads(
-            (
-                _repo_root() / "docs" / "proofs" / "work-095-extension-surface-proof.json"
-            ).read_text(encoding="utf-8")
-        ),
-    )
-    assert _extension_proof_summary(payload) == _extension_proof_summary(committed)
+    _assert_public_extension_proof_payload(payload)

@@ -11,9 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from pydex.evidence import ValidationEvidenceService
 from pydex.models.state import (
+    AcceptanceEvidenceSpec,
     DecisionRecord,
     PlanRevisionRecord,
+    ReadinessContract,
+    UserJourneySpec,
     WorkPacketRecord,
     WorkPacketUpdateRecord,
     WorkStatusRecord,
@@ -22,6 +26,7 @@ from pydex.state.ledger import (
     read_decision_ledger,
     read_progress_ledger,
     read_session_ledger,
+    read_validation_ledger,
     write_model_ledgers_atomically,
 )
 from pydex.state.replay import _merge_packet_updates
@@ -48,6 +53,12 @@ def _review_path_violation(_service: DevelopWorkflowService) -> tuple[list[str],
     return ["src/pydex/review/service.py"], []
 
 
+def _operator_proof_changed(_service: DevelopWorkflowService) -> tuple[list[str], list[str]]:
+    """Return a changed operator-proof artifact path."""
+
+    return ["docs/operator-proof.md"], []
+
+
 def _passing_validation(
     _service: DevelopWorkflowService,
     _packet: WorkPacketRecord,
@@ -62,6 +73,26 @@ def _passing_validation(
             returncode=0,
             stdout="ok",
             stderr="",
+        )
+    ], []
+
+
+def _passing_evidence_validation(
+    _service: DevelopWorkflowService,
+    _packet: WorkPacketRecord,
+) -> tuple[list[ValidationExecution], list[str]]:
+    """Return one passing validation result with recorded evidence metadata."""
+
+    return [
+        ValidationExecution(
+            name="tests",
+            display="uv run pytest tests/workflows/develop -q",
+            argv=["uv", "run", "pytest", "tests/workflows/develop", "-q"],
+            returncode=0,
+            stdout="ok",
+            stderr="",
+            evidence_id="ev-tests",
+            evidence_status="passed",
         )
     ], []
 
@@ -120,6 +151,18 @@ def _seed_develop_runtime(project_root: Path) -> None:
                         anti_goals=["Do not widen scope."],
                         success_criteria=["The harness passes."],
                         quality_bar="High",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator executes a packet and records durable progress."
+                        ],
+                        failure_modes=["Ambiguous packet authority blocks execution."],
+                        validation_expectations=["Focused develop tests and baseline checks pass."],
+                        architecture_assumptions=[
+                            "Keep develop state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening packet scope or product surfaces."
+                        ],
                         acceptable_tradeoffs=["Prefer explicit code."],
                         unacceptable_tradeoffs=["Do not sacrifice correctness."],
                         scope_constraints=["Keep the repo project-scoped."],
@@ -127,6 +170,8 @@ def _seed_develop_runtime(project_root: Path) -> None:
                         qa_scope_input="Ship the develop workflow.",
                         accepted_defaults=["Use uv."],
                         open_questions=[],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.92,
                     )
                 ],
@@ -195,6 +240,84 @@ def _seed_develop_runtime(project_root: Path) -> None:
             (runtime.layout.ledger_path("session-ledger"), []),
         ]
     )
+    runtime.write_current_views()
+
+
+def _append_ambiguous_intent(project_root: Path) -> None:
+    """Append an accepted intent with unresolved material planning questions."""
+
+    runtime = RuntimeStateService(project_root)
+    decision_path = runtime.layout.ledger_path("decision-log")
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decisions = read_decision_ledger(decision_path)
+    progress = read_progress_ledger(progress_path)
+    timestamp = datetime.now(tz=UTC)
+    decisions.append(
+        DecisionRecord(
+            timestamp=timestamp,
+            decision_id="dec-intent-ambiguous",
+            status="accepted",
+            kind="intent_contract",
+            plan_revision="plan-r1",
+            intent_id="intent-current",
+            problem_statement="Build the PyDex develop engine.",
+            target_outcome="Build the PyDex develop engine.",
+            desired_final_output="A native develop workflow with durable state.",
+            purpose="Operators need packet-safe development execution.",
+            material_open_questions=["Which user workflow proves develop is ready?"],
+            readiness_posture="needs_clarification",
+            confidence=0.6,
+        )
+    )
+    progress.append(
+        PlanRevisionRecord(
+            timestamp=timestamp,
+            record_type="plan_revision",
+            plan_revision="plan-r1",
+            status="accepted",
+            summary="Accepted ambiguous test intent.",
+            authoritative_projection="test fixture",
+        )
+    )
+    write_model_ledgers_atomically([(decision_path, decisions), (progress_path, progress)])
+    runtime.write_current_views()
+
+
+def _append_legacy_intent_without_posture(project_root: Path) -> None:
+    """Append a legacy accepted intent that predates readiness posture."""
+
+    runtime = RuntimeStateService(project_root)
+    decision_path = runtime.layout.ledger_path("decision-log")
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decisions = read_decision_ledger(decision_path)
+    progress = read_progress_ledger(progress_path)
+    timestamp = datetime.now(tz=UTC)
+    decisions.append(
+        DecisionRecord(
+            timestamp=timestamp,
+            decision_id="dec-intent-legacy",
+            status="accepted",
+            kind="intent_contract",
+            plan_revision="plan-r1",
+            intent_id="intent-current",
+            problem_statement="Build the PyDex develop engine.",
+            target_outcome="Build the PyDex develop engine.",
+            desired_final_output="A native develop workflow with durable state.",
+            purpose="Operators need packet-safe development execution.",
+            confidence=0.6,
+        )
+    )
+    progress.append(
+        PlanRevisionRecord(
+            timestamp=timestamp,
+            record_type="plan_revision",
+            plan_revision="plan-r1",
+            status="accepted",
+            summary="Accepted legacy test intent.",
+            authoritative_projection="test fixture",
+        )
+    )
+    write_model_ledgers_atomically([(decision_path, decisions), (progress_path, progress)])
     runtime.write_current_views()
 
 
@@ -401,6 +524,708 @@ def test_complete_blocks_when_ready_packet_has_out_of_scope_dirty_files(
     assert report.status == "blocked"
     assert report.blocked_reasons == [
         "Changed files fall outside the selected packet scope: src/pydex/review/service.py"
+    ]
+
+
+def test_complete_blocks_prototype_packet_claiming_qa_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prototype packets must not be completed with a QA-ready claim."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="prototype",
+                product_surfaces=["ui"],
+                target_users=["operator"],
+                notes=["Prototype only."],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed and User QA ready."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "work-048-develop-engine is marked prototype but the completion summary claims "
+        "QA-ready, production-ready, business-ready, or guided UX status."
+    ]
+
+
+def test_complete_blocks_qa_ready_claim_without_readiness_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A QA-ready completion claim must have a packet readiness contract."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Implemented the workflow and it is User QA ready."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "work-048-develop-engine has no readiness contract but the completion summary "
+        "claims QA-ready, production-ready, business-ready, or guided UX status."
+    ]
+
+
+def test_complete_blocks_ready_for_qa_done_evidence_without_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readiness claims in done evidence should trigger the same contract gate."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Implemented the workflow.",
+        done_evidence=["The workflow is ready for User QA."],
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "work-048-develop-engine has no readiness contract but the completion summary "
+        "claims QA-ready, production-ready, business-ready, or guided UX status."
+    ]
+
+
+def test_complete_blocks_missing_artifact_only_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Artifact-only readiness requirements must fail when the artifact is absent."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-docs",
+                        actor="operator",
+                        goal="Use the delivered CLI workflow.",
+                        steps=["Read the operator proof."],
+                        expected_outcome="The operator proof exists.",
+                        evidence_refs=["operator-proof"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="operator-proof",
+                        requirement="Operator proof artifact exists.",
+                        artifact_paths=["docs/operator-proof.md"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "Readiness evidence is missing or stale for "
+        "work-048-develop-engine:operator-proof."
+    ]
+
+
+def test_complete_blocks_ready_contract_without_evidence_requirements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-ready packets need at least one mapped evidence requirement."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-primary",
+                        actor="operator",
+                        goal="Run the CLI.",
+                        steps=["Run the command."],
+                        expected_outcome="The command succeeds.",
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert (
+        "work-048-develop-engine has no mapped readiness evidence requirements."
+        in report.blocked_reasons
+    )
+
+
+def test_complete_blocks_ready_contract_without_journeys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """QA-ready packets need mapped journeys even when command evidence passes."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="cli-proof",
+                        requirement="CLI journey is proven.",
+                        validation_commands=["uv run pytest tests/workflows/develop -q"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        DevelopWorkflowService,
+        "_run_validation_commands",
+        _passing_evidence_validation,
+    )
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "work-048-develop-engine has no mapped readiness journeys."
+    ]
+
+
+def test_complete_does_not_satisfy_artifact_glob_with_directory_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Artifact glob readiness proof must resolve to a file, not only a directory."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-docs",
+                        actor="operator",
+                        goal="Read the proof.",
+                        steps=["Open the proof."],
+                        expected_outcome="The proof exists.",
+                        evidence_refs=["operator-proof"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="operator-proof",
+                        requirement="Operator proof artifact exists.",
+                        artifact_paths=["docs/**"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "Readiness evidence is missing or stale for "
+        "work-048-develop-engine:operator-proof."
+    ]
+
+
+def test_complete_allows_project_relative_readiness_artifact_glob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A project-local artifact matching a readiness glob should satisfy the contract."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "operator-proof.md").write_text("proof\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-docs",
+                        actor="operator",
+                        goal="Use the delivered CLI workflow.",
+                        steps=["Read the operator proof."],
+                        expected_outcome="The operator proof exists.",
+                        evidence_refs=["operator-proof"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="operator-proof",
+                        requirement="Operator proof artifact exists.",
+                        artifact_paths=["docs/**"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(
+        DevelopWorkflowService,
+        "_collect_changed_paths",
+        _operator_proof_changed,
+    )
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "done"
+
+
+def test_complete_rejects_absolute_readiness_artifact_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readiness artifacts must be project-relative and cannot use host paths."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    external_artifact = tmp_path.parent / "operator-proof.md"
+    external_artifact.write_text("proof\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-docs",
+                        actor="operator",
+                        goal="Use the delivered CLI workflow.",
+                        steps=["Read the operator proof."],
+                        expected_outcome="The operator proof exists.",
+                        evidence_refs=["operator-proof"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="operator-proof",
+                        requirement="Operator proof artifact exists.",
+                        artifact_paths=[str(external_artifact)],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "Readiness evidence is missing or stale for "
+        "work-048-develop-engine:operator-proof."
+    ]
+
+
+def test_complete_allows_command_mapped_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A QA-ready packet should complete when mapped command evidence is recorded."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-tests",
+                        actor="operator",
+                        goal="Use the delivered CLI workflow.",
+                        steps=["Run mapped tests."],
+                        expected_outcome="The mapped tests pass.",
+                        evidence_refs=["mapped-tests"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="mapped-tests",
+                        requirement="Mapped command evidence exists.",
+                        validation_commands=["uv run pytest tests/workflows/develop -q"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        DevelopWorkflowService,
+        "_run_validation_commands",
+        _passing_evidence_validation,
+    )
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "done"
+
+
+def test_complete_blocks_unproven_recovery_readiness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop completion should not mark data readiness done with only happy-path proof."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["data"],
+                target_users=["operator"],
+                failure_modes=["Bad CSV uploads must show recovery guidance."],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="data-upload",
+                        actor="operator",
+                        goal="Upload data.",
+                        steps=["Upload a CSV."],
+                        expected_outcome="The upload succeeds.",
+                        evidence_refs=["happy-path"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="happy-path",
+                        requirement="CSV upload happy path passes.",
+                        validation_commands=["uv run pytest tests/workflows/develop -q"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        DevelopWorkflowService,
+        "_run_validation_commands",
+        _passing_evidence_validation,
+    )
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "work-048-develop-engine has no mapped readiness recovery proof."
+    ]
+
+
+def test_complete_rejects_near_miss_command_mapped_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Command evidence matching should not accept a different prefix-sharing command."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="queued",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["cli"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="cli-tests",
+                        actor="operator",
+                        goal="Run mapped tests.",
+                        steps=["Run mapped tests."],
+                        expected_outcome="The mapped tests pass.",
+                        evidence_refs=["mapped-tests"],
+                    )
+                ],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="mapped-tests",
+                        requirement="Mapped command evidence exists.",
+                        validation_commands=["uv run pytest tests/ui"],
+                    )
+                ],
+            ),
+        )
+    )
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+
+    def near_miss_validation(
+        _service: DevelopWorkflowService,
+        _packet: WorkPacketRecord,
+    ) -> tuple[list[ValidationExecution], list[str]]:
+        return [
+            ValidationExecution(
+                name="tests",
+                display="uv run pytest tests/ui-extra",
+                argv=["uv", "run", "pytest", "tests/ui-extra"],
+                returncode=0,
+                stdout="ok",
+                stderr="",
+                evidence_id="ev-tests",
+                evidence_status="passed",
+            )
+        ], []
+
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(DevelopWorkflowService, "_run_validation_commands", near_miss_validation)
+
+    report = DevelopWorkflowService(tmp_path).complete_current_work(
+        summary="Completed the packet."
+    )
+
+    assert report.status == "blocked"
+    assert report.blocked_reasons == [
+        "Readiness evidence is missing or stale for "
+        "work-048-develop-engine:mapped-tests."
     ]
 
 
@@ -1305,6 +2130,48 @@ def test_inspect_blocks_when_packet_handoff_is_not_develop(
     )
 
 
+def test_inspect_blocks_unresolved_material_plan_ambiguity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop should not start non-prototype work from an ambiguous accepted plan."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    _append_ambiguous_intent(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+
+    report = DevelopWorkflowService(tmp_path).inspect_current_work(
+        work_id="work-048-develop-engine"
+    )
+
+    assert report.status == "blocked"
+    assert any("unresolved material ambiguity" in reason for reason in report.blocked_reasons)
+    assert any(
+        "Which user workflow proves develop is ready?" in reason
+        for reason in report.blocked_reasons
+    )
+
+
+def test_inspect_blocks_legacy_intent_without_readiness_posture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy accepted intents should fail closed until planning is refreshed."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    _append_legacy_intent_without_posture(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+
+    report = DevelopWorkflowService(tmp_path).inspect_current_work(
+        work_id="work-048-develop-engine"
+    )
+
+    assert report.status == "blocked"
+    assert any("missing a valid readiness posture" in reason for reason in report.blocked_reasons)
+
+
 def test_validate_blocks_when_no_packet_is_available(tmp_path: Path) -> None:
     """Validation should fail cleanly when there is no active or ready develop packet."""
 
@@ -1466,6 +2333,53 @@ def test_run_validation_commands_stop_after_first_real_failure(
     ]
 
 
+def test_run_validation_commands_blocks_incomplete_current_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful command with missing fingerprint artifacts should block completion."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        develop_service_module,
+        "_resolve_uv_command_prefix",
+        _py_uv_command,
+    )
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout="quality gate passed", stderr="")
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
+
+    service = DevelopWorkflowService(tmp_path)
+    packet = service._resolve_context(None).packet
+    assert packet is not None
+    packet = packet.model_copy(
+        update={
+            "validation_commands": [
+                (
+                    "uv run pyplexity check --format text --json-out "
+                    ".pydex/artifacts/pyplexity.json"
+                )
+            ]
+        }
+    )
+
+    results, blocked_reasons = service._run_validation_commands(packet)
+
+    assert results[0].returncode == 0
+    assert results[0].evidence_status == "blocked"
+    assert blocked_reasons == [
+        (
+            "Validation evidence for `uv run pyplexity check --format text --json-out "
+            ".pydex/artifacts/pyplexity.json` could not be fingerprinted completely; "
+            "rerun after all required inputs and artifacts are available."
+        )
+    ]
+
+
 def test_run_validation_commands_report_missing_executable_startup_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1493,8 +2407,130 @@ def test_run_validation_commands_report_missing_executable_startup_error(
 
     results, blocked_reasons = service._run_validation_commands(packet)
 
-    assert results == []
+    assert len(results) == 1
+    assert results[0].returncode == -127
+    assert results[0].evidence_status == "blocked"
     assert "Could not start validation command `missing-tool --check`" in blocked_reasons[0]
+    evidence = read_validation_ledger(
+        RuntimeStateService(tmp_path).layout.ledger_path("validation-ledger")
+    )
+    assert evidence[-1].status == "blocked"
+    assert evidence[-1].stderr_digest
+
+
+def test_run_validation_commands_reuses_matching_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop validation should skip subprocess execution when evidence is fresh."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        develop_service_module,
+        "_resolve_uv_command_prefix",
+        _py_uv_command,
+    )
+
+    service = DevelopWorkflowService(tmp_path)
+    packet = service._resolve_context(None).packet
+    assert packet is not None
+    packet = packet.model_copy(
+        update={"validation_commands": ["uv run pytest tests/workflows/develop -q"]}
+    )
+
+    first_calls = 0
+
+    def first_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        nonlocal first_calls
+        first_calls += 1
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", first_run)
+    first_results, first_blocked = service._run_validation_commands(packet)
+    assert first_blocked == []
+    assert first_results[0].evidence_status == "passed"
+    assert first_calls == 1
+
+    def fail_if_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("fresh validation evidence should have been reused")
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", fail_if_run)
+    service.explain_reuse = True
+    second_results, second_blocked = service._run_validation_commands(packet)
+
+    assert second_blocked == []
+    assert second_results[0].returncode == 0
+    assert second_results[0].evidence_status == "reused"
+    assert second_results[0].reused_from_evidence_id == first_results[0].evidence_id
+    assert service.reuse_explanations == [
+        (
+            "Reuse available for uv run pytest tests/workflows/develop -q: "
+            "Prior successful validation evidence matches the current fingerprint."
+        )
+    ]
+
+
+def test_run_validation_commands_reruns_when_evidence_is_stale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Develop validation should execute again when scoped inputs change."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+    monkeypatch.setattr(DevelopWorkflowService, "_collect_changed_paths", _no_changed_paths)
+    monkeypatch.setattr(
+        develop_service_module,
+        "_resolve_uv_command_prefix",
+        _py_uv_command,
+    )
+
+    service = DevelopWorkflowService(tmp_path)
+    packet = service._resolve_context(None).packet
+    assert packet is not None
+    packet = packet.model_copy(
+        update={"validation_commands": ["uv run pytest tests/workflows/develop -q"]}
+    )
+
+    calls = 0
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(returncode=0, stdout=f"ok {calls}", stderr="")
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
+    service._run_validation_commands(packet)
+    (tmp_path / "README.md").write_text("# changed\n", encoding="utf-8")
+    results, blocked_reasons = service._run_validation_commands(packet)
+
+    assert blocked_reasons == []
+    assert calls == 2
+    assert results[0].evidence_status == "passed"
+    assert ValidationEvidenceService(tmp_path).find_reusable(
+        develop_service_module.build_validation_command_spec(
+            work_id=packet.work_id,
+            plan_revision=packet.plan_revision,
+            tier="packet",
+            command_name="tests",
+            display="uv run pytest tests/workflows/develop -q",
+            argv=[
+                "py",
+                "-3.14",
+                "-m",
+                "uv",
+                "run",
+                "pytest",
+                "tests/workflows/develop",
+                "-q",
+            ],
+            cwd=tmp_path,
+            allowed_write_paths=packet.allowed_write_paths,
+            forbidden_write_paths=packet.forbidden_write_paths,
+        )
+    ).reusable
 
 
 def test_run_validation_commands_timeout_becomes_blocked_reason(
@@ -1564,6 +2600,7 @@ def test_collect_changed_paths_parses_git_porcelain_output(
         return SimpleNamespace(
             returncode=0,
             stdout=b" M src\\pydex\\cli\\app.py\0?? tests\\cli\\test_develop_commands.py\0",
+            stderr=b"",
         )
 
     monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
@@ -1584,7 +2621,7 @@ def test_collect_changed_paths_warns_when_git_status_is_unavailable(
     _seed_develop_runtime(tmp_path)
 
     def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=1, stdout=b"")
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"fatal")
 
     monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
 
@@ -1592,6 +2629,32 @@ def test_collect_changed_paths_warns_when_git_status_is_unavailable(
 
     assert changed_paths == []
     assert "Git status is unavailable" in notes[0]
+
+
+def test_collect_changed_paths_warns_when_git_status_emits_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Git status warnings make scope enforcement unsafe even with exit code zero."""
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
+    _seed_develop_runtime(tmp_path)
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            returncode=0,
+            stdout=b" M src\\pydex\\cli\\app.py\0",
+            stderr=b"warning: could not open directory",
+        )
+
+    monkeypatch.setattr(develop_service_module.subprocess, "run", fake_run)
+
+    changed_paths, notes = DevelopWorkflowService(tmp_path)._collect_changed_paths()
+
+    assert changed_paths == []
+    assert notes == [
+        "Git status is unavailable, so PyDex cannot enforce packet write boundaries safely."
+    ]
 
 
 def test_collect_changed_paths_warns_when_git_status_cannot_start(

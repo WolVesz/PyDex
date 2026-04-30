@@ -18,7 +18,7 @@ history. The next task is unclear after context changes. Tests are run inconsist
 hooks point at an old checkout. Parallel edits overlap. Review happens without a stable scope.
 
 PyDex makes those pieces explicit in the repo. The project carries its current intent, plan, work
-queue, blockers, validation commands, review history, local adapters, and public proof summaries.
+queue, blockers, validation commands, review history, and local adapters.
 Codex and the human operator can inspect the same source of truth.
 
 ## What Makes It Valuable
@@ -168,7 +168,7 @@ Generated projects include `[tool.pyplexity]` with:
 - `preset = "brownfield"` for existing projects
 - `json_out = ".pydex/artifacts/pyplexity.json"`
 - excludes for `.pydex/`, `.codex/`, `.codex-memory/`, `.venv/`, caches, builds, generated/vendor
-  paths, and `docs/proofs/`
+  paths, `docs/plans/`, and `docs/proofs/`
 
 See [docs/initialize-engine.md](docs/initialize-engine.md).
 
@@ -274,25 +274,26 @@ bar.
 
 Validated packaged support floor: Python `3.14`.
 
-## Release Evidence
+## Local Proof Evidence
 
-Public proof evidence lives in `docs/proofs/*.json` as sanitized summaries. These files include
-scenario names, success state, command names, return codes, setup/toolchain status, workflow status,
-and validation command results. They do not include raw stdout/stderr, usernames, temp paths,
-interpreter paths, wheelhouse paths, or absolute local paths.
+Proof evidence is generated locally under `.pydex/proofs/`, not released as tracked source.
+Sanitized summaries may be written under `.pydex/proofs/summaries/`. These files include scenario
+names, success state, command names, return codes, setup/toolchain status, workflow status, and
+validation command results. They do not include raw stdout/stderr, usernames, temp paths, interpreter
+paths, wheelhouse paths, or absolute local paths.
 
 Raw local proof transcripts are optional and ignored under `.pydex/proofs/raw/`.
 
 ```powershell
 .\.venv\Scripts\python scripts\run_core_runtime_proof.py `
   --scenario full-cli `
-  --output docs\proofs\work-050-full-cli-proof.json `
+  --output .pydex\proofs\summaries\work-050-full-cli-proof.json `
   --raw-output .pydex\proofs\raw\work-050-full-cli-proof.raw.json `
   --json
 
 .\.venv\Scripts\python scripts\run_extension_surface_proof.py `
   --scenario all `
-  --output docs\proofs\work-095-extension-surface-proof.json `
+  --output .pydex\proofs\summaries\work-095-extension-surface-proof.json `
   --raw-output .pydex\proofs\raw\work-095-extension-surface-proof.raw.json `
   --json
 ```

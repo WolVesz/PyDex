@@ -81,6 +81,22 @@ def _seed_initialize_cli_runtime(project_root: Path) -> None:
                         anti_goals=["Do not widen scope."],
                         success_criteria=["The harness passes."],
                         quality_bar="High",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator initializes a Python project before development."
+                        ],
+                        failure_modes=[
+                            "Ambiguous initialization intent blocks before scaffolding."
+                        ],
+                        validation_expectations=[
+                            "Initialize validation and the baseline harness pass."
+                        ],
+                        architecture_assumptions=[
+                            "Keep initialize state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before changing setup/toolchain scope."
+                        ],
                         acceptable_tradeoffs=["Prefer explicit code."],
                         unacceptable_tradeoffs=["Do not sacrifice correctness."],
                         scope_constraints=["Keep the repo project-scoped."],
@@ -88,6 +104,8 @@ def _seed_initialize_cli_runtime(project_root: Path) -> None:
                         qa_scope_input="Ship the CLI.",
                         accepted_defaults=["Use uv."],
                         open_questions=[],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.9,
                     )
                 ],
@@ -147,6 +165,25 @@ def test_initialize_inspect_reports_current_plan_state(
     assert any(path.endswith("config\\pydex.yaml") for path in payload["missing_paths"])
 
 
+def test_initialize_inspect_blocks_fast_mode_policy(
+    initialize_cli_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initialize inspect should honor the workflow Codex policy gate."""
+
+    _seed_initialize_cli_runtime(initialize_cli_repo)
+    codex_config = initialize_cli_repo / "codex-config.toml"
+    codex_config.write_text('service_tier = "fast"\n', encoding="utf-8")
+    monkeypatch.setenv("PYDEX_CODEX_CONFIG_PATH", str(codex_config))
+    monkeypatch.chdir(initialize_cli_repo)
+
+    result = CliRunner().invoke(app, ["initialize", "inspect", "--json"])
+
+    assert result.exit_code == 2
+    assert "Codex policy blocks this workflow" in result.stderr
+    assert "service_tier selects fast" in result.stderr
+
+
 def test_initialize_inspect_requires_setup_before_bare_repo_bootstrap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -174,7 +211,11 @@ def test_initialize_apply_returns_nonzero_on_blocked_report(
             self,
             *,
             allow_toolchain_install: bool = False,
+            reuse: bool = True,
+            explain_reuse: bool = False,
         ) -> InitializeRunReport:
+            del reuse
+            del explain_reuse
             return InitializeRunReport(
                 status="blocked",
                 project_root=str(initialize_cli_repo),
@@ -212,7 +253,10 @@ def test_initialize_apply_real_cli_path_supports_allow_toolchain_install(
     monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
-        del project_root
+        if command.name == "quality_gate":
+            artifact = project_root / ".pydex" / "artifacts" / "pyplexity.json"
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_text("{}", encoding="utf-8")
         return CommandExecution(
             name=command.name,
             argv=command.argv,
@@ -302,7 +346,10 @@ def test_initialize_apply_rerun_keeps_next_non_initialize_packet_ready(
     monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
 
     def fake_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
-        del project_root
+        if command.name == "quality_gate":
+            artifact = project_root / ".pydex" / "artifacts" / "pyplexity.json"
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.write_text("{}", encoding="utf-8")
         return CommandExecution(
             name=command.name,
             argv=command.argv,

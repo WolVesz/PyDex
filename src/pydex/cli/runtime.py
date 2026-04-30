@@ -14,6 +14,7 @@ from typing import Literal
 from pydex.codex_policy import CodexPolicyService
 from pydex.codex_policy.models import policy_summary
 from pydex.config import BridgeMode, LoadedOperatorSettings, OperatorScope, load_operator_settings
+from pydex.evidence import EvidencePosture, ValidationEvidenceService
 from pydex.models.state import CurrentBlocker, StateSnapshot
 from pydex.paths import (
     compatibility_state_root,
@@ -23,6 +24,8 @@ from pydex.paths import (
     runtime_state_root,
 )
 from pydex.state import RuntimeStateService, build_runtime_layout
+from pydex.state.ledger import read_progress_ledger
+from pydex.state.replay import materialize_current_packets
 from pydex.toolchain import ToolchainCommandResult, bootstrap_uv_in_active_environment
 
 REQUIRED_COMPATIBILITY_FILES = (
@@ -60,6 +63,10 @@ class DoctorReport:
     compatibility_bridge_available: bool
     codex_policy_status: str
     codex_policy_blocked_reasons: list[str]
+    evidence_ready: bool
+    missing_evidence: int
+    stale_evidence: int
+    reusable_evidence: int
     next_ready_work_id: str | None
     plan_revision: str | None
 
@@ -77,6 +84,10 @@ class DoctorReport:
             "compatibility_bridge_available": self.compatibility_bridge_available,
             "codex_policy_status": self.codex_policy_status,
             "codex_policy_blocked_reasons": self.codex_policy_blocked_reasons,
+            "evidence_ready": self.evidence_ready,
+            "missing_evidence": self.missing_evidence,
+            "stale_evidence": self.stale_evidence,
+            "reusable_evidence": self.reusable_evidence,
             "next_ready_work_id": self.next_ready_work_id,
             "plan_revision": self.plan_revision,
         }
@@ -93,6 +104,10 @@ class DoctorReport:
             f"setup_required={self.setup_required}",
             f"compatibility_bridge_available={self.compatibility_bridge_available}",
             f"codex_policy_status={self.codex_policy_status}",
+            f"evidence_ready={self.evidence_ready}",
+            f"missing_evidence={self.missing_evidence}",
+            f"stale_evidence={self.stale_evidence}",
+            f"reusable_evidence={self.reusable_evidence}",
             f"plan_revision={self.plan_revision}",
             f"next_ready_work_id={self.next_ready_work_id}",
             *[
@@ -121,6 +136,10 @@ class StatusReport:
     done_work_ids: list[str]
     blocker_summaries: list[dict[str, object]]
     accepted_defaults: list[str]
+    evidence_ready: bool
+    missing_evidence: int
+    stale_evidence: int
+    reusable_evidence: int
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-serializable view of the status report."""
@@ -141,6 +160,10 @@ class StatusReport:
             "done_work_ids": self.done_work_ids,
             "blocker_summaries": self.blocker_summaries,
             "accepted_defaults": self.accepted_defaults,
+            "evidence_ready": self.evidence_ready,
+            "missing_evidence": self.missing_evidence,
+            "stale_evidence": self.stale_evidence,
+            "reusable_evidence": self.reusable_evidence,
         }
 
     def as_lines(self) -> list[str]:
@@ -155,6 +178,10 @@ class StatusReport:
             f"ready_work_ids={','.join(self.ready_work_ids)}",
             f"blocked_work_ids={','.join(self.blocked_work_ids)}",
             f"done_work_ids={','.join(self.done_work_ids)}",
+            f"evidence_ready={self.evidence_ready}",
+            f"missing_evidence={self.missing_evidence}",
+            f"stale_evidence={self.stale_evidence}",
+            f"reusable_evidence={self.reusable_evidence}",
         ]
         if self.setup_required and self.setup_hint is not None:
             lines.append(f"setup_hint={self.setup_hint}")
@@ -347,6 +374,7 @@ def build_doctor_report(start: Path | None = None) -> DoctorReport:
     snapshot = _load_snapshot_if_initialized(loaded.project_root)
     status_report = build_status_report(loaded.project_root, loaded=loaded, snapshot=snapshot)
     codex_policy_report = CodexPolicyService(loaded.project_root).inspect()
+    evidence = _evidence_posture(loaded.project_root, snapshot)
     return DoctorReport(
         project_root=loaded.project_root,
         python_version=platform.python_version(),
@@ -358,6 +386,10 @@ def build_doctor_report(start: Path | None = None) -> DoctorReport:
         compatibility_bridge_available=_compatibility_bridge_available(loaded.project_root),
         codex_policy_status=codex_policy_report.status,
         codex_policy_blocked_reasons=list(codex_policy_report.blocked_reasons),
+        evidence_ready=evidence.evidence_ready,
+        missing_evidence=evidence.missing_evidence,
+        stale_evidence=evidence.stale_evidence,
+        reusable_evidence=evidence.reusable_evidence,
         next_ready_work_id=status_report.next_ready_work_id,
         plan_revision=status_report.plan_revision,
     )
@@ -398,6 +430,7 @@ def build_status_report(
         if current_snapshot is not None
         else []
     )
+    evidence = _evidence_posture(resolved.project_root, current_snapshot)
     return StatusReport(
         project_root=resolved.project_root,
         runtime_state_root=runtime_state_root(resolved.project_root),
@@ -426,6 +459,10 @@ def build_status_report(
         accepted_defaults=(
             current_snapshot.intent.accepted_defaults if current_snapshot is not None else []
         ),
+        evidence_ready=evidence.evidence_ready,
+        missing_evidence=evidence.missing_evidence,
+        stale_evidence=evidence.stale_evidence,
+        reusable_evidence=evidence.reusable_evidence,
     )
 
 
@@ -627,6 +664,25 @@ def _blocker_as_dict(blocker: CurrentBlocker) -> dict[str, object]:
         "summary": blocker.summary,
         "source_timestamp": blocker.source_timestamp.isoformat(),
     }
+
+
+def _evidence_posture(
+    project_root: Path,
+    snapshot: StateSnapshot | None = None,
+) -> EvidencePosture:
+    """Return compact evidence posture without requiring initialized ledgers."""
+
+    if snapshot is None:
+        return ValidationEvidenceService(project_root).posture_for_packets([])
+    layout = build_runtime_layout(project_root)
+    progress = read_progress_ledger(layout.ledger_path("progress-ledger"))
+    packets = materialize_current_packets(snapshot, progress)
+    target_work_ids = [*snapshot.work.active_work_ids, *snapshot.work.blocked_work_ids]
+    if snapshot.work.next_ready_work_id is not None:
+        target_work_ids.append(snapshot.work.next_ready_work_id)
+    target_set = set(target_work_ids)
+    expected_packets = [packet for packet in packets if packet.work_id in target_set]
+    return ValidationEvidenceService(project_root).posture_for_packets(expected_packets)
 
 
 def _project_python_executable(project_root: Path) -> Path:

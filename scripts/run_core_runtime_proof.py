@@ -349,6 +349,18 @@ def _run_bootstrap_commands(
         "The CLI prints the configured greeting.",
         "--success-criterion",
         "The local harness passes before review.",
+        "--target-user",
+        "CLI operators",
+        "--primary-workflow",
+        "A CLI operator runs the greeting command and sees the configured greeting.",
+        "--validation-expectation",
+        "Focused CLI tests prove the greeting workflow and the baseline harness passes.",
+        "--failure-mode",
+        "Invalid CLI input returns clear recovery guidance without partial state changes.",
+        "--architecture-assumption",
+        "Keep the implementation Python-first with Typer and repo-local configuration.",
+        "--autonomy-boundary",
+        "Ask before adding product surfaces, services, or dependencies outside the CLI plan.",
         "--json",
     ]
     sequence = [
@@ -469,10 +481,10 @@ def _setup_uv_command(commands: list[CommandRecord]) -> list[str]:
         if payload is None:
             break
         uv_command = payload.get("uv_command")
-        if isinstance(uv_command, list) and all(
-            isinstance(part, str) for part in uv_command
-        ):
-            return cast(list[str], uv_command)
+        if isinstance(uv_command, list):
+            raw_uv_command = cast(list[object], uv_command)
+            if all(isinstance(part, str) for part in raw_uv_command):
+                return cast(list[str], raw_uv_command)
         break
     msg = "Setup did not report a runnable uv command."
     raise RuntimeError(msg)
@@ -831,7 +843,7 @@ def _proof_notes(repo_root: Path, commands: list[CommandRecord]) -> list[str]:
 
 
 def public_proof_summary(result: ProofResult) -> dict[str, Any]:
-    """Return the public-safe proof summary for release evidence."""
+    """Return the sanitized local proof summary."""
 
     return {
         "schema_version": PUBLIC_PROOF_SCHEMA_VERSION,
@@ -851,7 +863,7 @@ def public_proof_summary(result: ProofResult) -> dict[str, Any]:
 
 
 def public_command_summary(command: CommandRecord) -> dict[str, object]:
-    """Return command-level public proof facts without argv, cwd, or raw streams."""
+    """Return command-level sanitized proof facts without argv, cwd, or raw streams."""
 
     return {
         "name": command.name,
@@ -1022,7 +1034,7 @@ def _dict_value(value: object) -> dict[str, Any]:
 
 
 def _safe_public_text(value: str | None) -> str | None:
-    """Redact path-like local details from public proof text."""
+    """Redact path-like local details from sanitized proof text."""
 
     if value is None:
         return None
@@ -1065,7 +1077,7 @@ def main() -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to write the public-safe JSON proof summary.",
+        help="Optional path to write the sanitized JSON proof summary.",
     )
     parser.add_argument(
         "--raw-output",

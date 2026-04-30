@@ -131,16 +131,20 @@ Environment variables with the `PYDEX_` prefix override YAML values.
 
 ## Planning Surface
 
-- `pydex plan draft` creates a planning draft or surfaces the highest-value unresolved intent
-  questions.
-- `pydex plan draft --accept-assumptions --preview` lets the operator inspect a full planning
-  package without mutating canonical state.
+- `pydex plan draft` creates a planning draft or surfaces blocking material intent questions.
+  Production-grade drafts need users, workflows, output shape, acceptance criteria, validation
+  evidence, recovery behavior, architecture assumptions, and autonomy boundaries.
+- `pydex plan draft --accept-assumptions --preview` lets the operator inspect a planning package,
+  but material ambiguity still blocks non-prototype work.
+- `pydex plan draft --prototype` is the explicit exploratory path; it records unresolved material
+  questions and cannot be used for QA-ready or production-ready claims.
 - `pydex plan show` returns the current accepted plan revision, revision-bound intent summary,
   current packet statuses, and packet order from canonical replay.
 - `pydex plan review` runs the deterministic local Socratic hardening pass against the current
   canonical plan.
-- Plan review flags missing repo/QA grounding, root-wide packet scope, speculative abstractions,
-  broad rewrites, missing acceptance evidence, and missing validation evidence before packets lock.
+- Plan review flags unresolved material questions, missing user workflows, missing evidence,
+  missing stop conditions, root-wide packet scope, speculative abstractions, broad rewrites, and
+  other adversarial pre-mortem risks before packets lock.
 
 ## Team Surface
 

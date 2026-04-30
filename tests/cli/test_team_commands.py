@@ -39,6 +39,25 @@ def test_team_plan_reports_selected_wave_json(
     assert [entry["packet_status"] for entry in payload["selected_packets"]] == ["ready", "ready"]
 
 
+def test_team_plan_blocks_fast_mode_policy(
+    orchestration_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Team workflow commands should not proceed when Codex Fast mode is configured."""
+
+    seed_team_runtime(orchestration_repo)
+    codex_config = orchestration_repo / "codex-config.toml"
+    codex_config.write_text('service_tier = "fast"\n', encoding="utf-8")
+    monkeypatch.setenv("PYDEX_CODEX_CONFIG_PATH", str(codex_config))
+    monkeypatch.chdir(orchestration_repo)
+
+    result = CliRunner().invoke(app, ["team", "plan", "--json"])
+
+    assert result.exit_code == 2
+    assert "Codex policy blocks this workflow" in result.stderr
+    assert "service_tier selects fast" in result.stderr
+
+
 def test_team_provision_and_status_report_worktrees(
     orchestration_repo: Path,
     monkeypatch: pytest.MonkeyPatch,

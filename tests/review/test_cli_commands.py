@@ -76,8 +76,22 @@ def _seed_review_runtime(
                         target_outcome="Build the PyDex review runtime.",
                         desired_final_output="A review runtime with durable pass history.",
                         purpose="Operators need a first-class recursive review surface.",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator prepares and runs recursive review for a ready packet."
+                        ],
+                        failure_modes=["Unresolved scope or evidence gaps block review."],
+                        validation_expectations=["Focused review tests and baseline checks pass."],
+                        architecture_assumptions=[
+                            "Keep review state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening review scope or accepting scope creep."
+                        ],
                         qa_scope_input="Ship the native review runtime.",
                         accepted_defaults=["Use uv."],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.93,
                     )
                 ],
@@ -192,8 +206,22 @@ def _append_release_signoff_packets(project_root: Path) -> None:
                         target_outcome="Build the PyDex review runtime.",
                         desired_final_output="A review runtime with durable pass history.",
                         purpose="Operators need a first-class recursive review surface.",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator prepares and runs recursive review for a ready packet."
+                        ],
+                        failure_modes=["Unresolved scope or evidence gaps block review."],
+                        validation_expectations=["Focused review tests and baseline checks pass."],
+                        architecture_assumptions=[
+                            "Keep review state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening review scope or accepting scope creep."
+                        ],
                         qa_scope_input="Ship the native review runtime.",
                         accepted_defaults=["Use uv."],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.93,
                     )
                 ],
@@ -391,6 +419,7 @@ def _append_terminal_review_packet(project_root: Path, *, work_id: str) -> None:
 def _passing_validation(
     _service: ReviewWorkflowService,
     _packet: WorkPacketRecord,
+    **_kwargs: object,
 ) -> tuple[list[ReviewValidationExecution], list[str]]:
     return [
         ReviewValidationExecution(
@@ -431,6 +460,7 @@ def _passing_validation(
 def _failing_validation(
     _service: ReviewWorkflowService,
     _packet: WorkPacketRecord,
+    **_kwargs: object,
 ) -> tuple[list[ReviewValidationExecution], list[str]]:
     return [
         ReviewValidationExecution(

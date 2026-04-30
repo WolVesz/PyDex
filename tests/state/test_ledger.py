@@ -17,6 +17,7 @@ from pydex.state.ledger import (
     read_repo_map,
     read_worktree_ledger,
     write_json_documents_atomically,
+    write_text_atomic,
 )
 
 
@@ -172,3 +173,27 @@ def test_write_json_documents_atomically_rolls_back_on_replace_failure(
 
     assert json.loads(target_intent.read_text(encoding="utf-8")) == {"version": "old-intent"}
     assert json.loads(target_plan.read_text(encoding="utf-8")) == {"version": "old-plan"}
+
+
+def test_write_text_atomic_retries_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient Windows replace lock should not fail the ledger write."""
+
+    target = tmp_path / "validation-ledger.jsonl"
+    original_replace = os.replace
+    replace_calls = {"count": 0}
+
+    def flaky_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        replace_calls["count"] += 1
+        if replace_calls["count"] == 1:
+            raise PermissionError("transient lock")
+        original_replace(src, dst)
+
+    monkeypatch.setattr("pydex.state.ledger.os.replace", flaky_replace)
+
+    write_text_atomic(target, "ok\n")
+
+    assert target.read_text(encoding="utf-8") == "ok\n"
+    assert replace_calls["count"] == 2

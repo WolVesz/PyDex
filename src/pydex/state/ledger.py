@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -17,11 +18,15 @@ from pydex.models.state import (
     ProgressRecord,
     RepoMapRecord,
     SessionRecord,
+    ValidationEvidenceRecord,
     WorktreeLedgerRecord,
 )
 
 type JsonDict = dict[str, Any]
 type JsonRow = tuple[int, JsonDict]
+
+_REPLACE_RETRY_ATTEMPTS = 5
+_REPLACE_RETRY_DELAY_SECONDS = 0.05
 
 
 class StateValidationError(ValueError):
@@ -138,7 +143,7 @@ def write_text_documents_atomically(documents: Sequence[tuple[Path, str]]) -> No
             else:
                 backup_paths.append((None, target_path))
         for staged_path, target_path in staged_paths:
-            os.replace(staged_path, target_path)
+            _replace_text_file(staged_path, target_path)
             replaced_targets.append(target_path)
     except Exception:
         for backup_path, target_path in reversed(backup_paths):
@@ -148,7 +153,7 @@ def write_text_documents_atomically(documents: Sequence[tuple[Path, str]]) -> No
                 if target_path.exists():
                     target_path.unlink()
                 continue
-            os.replace(backup_path, target_path)
+            _replace_text_file(backup_path, target_path)
         raise
     finally:
         for staged_path, _ in staged_paths:
@@ -165,10 +170,23 @@ def write_text_atomic(path: Path, payload: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     staged_path = _write_temp_text(path, payload)
     try:
-        os.replace(staged_path, path)
+        _replace_text_file(staged_path, path)
     finally:
         if staged_path.exists():
             staged_path.unlink()
+
+
+def _replace_text_file(source_path: Path, target_path: Path) -> None:
+    """Replace one text file, retrying transient Windows permission races."""
+
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            os.replace(source_path, target_path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
 
 
 def _write_temp_text(target_path: Path, payload: str) -> Path:
@@ -234,3 +252,9 @@ def read_worktree_ledger(path: Path) -> list[WorktreeLedgerRecord]:
             message = f"Invalid worktree-ledger row in {path} line {line_number}: {exc}"
             raise StateValidationError(message) from exc
     return validated
+
+
+def read_validation_ledger(path: Path) -> list[ValidationEvidenceRecord]:
+    """Read the validation-evidence ledger."""
+
+    return read_model_ledger(path, ValidationEvidenceRecord)

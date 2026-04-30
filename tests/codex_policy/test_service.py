@@ -133,13 +133,20 @@ def test_render_escapes_repo_config_values_as_toml_strings(tmp_path: Path) -> No
 
     _minimal_repo(tmp_path)
     injected_model = 'gpt-5.5"\n[features]\nfast_mode = true'
+    yaml_newline = chr(92) + "n"
     (tmp_path / "config" / "pydex.yaml").write_text(
         "\n".join(
             [
                 "codex_policy:",
                 "  profiles:",
                 "    planning:",
-                '      model: "gpt-5.5\\"\\n[features]\\nfast_mode = true"',
+                (
+                    '      model: "gpt-5.5\\"'
+                    + yaml_newline
+                    + "[features]"
+                    + yaml_newline
+                    + 'fast_mode = true"'
+                ),
             ]
         )
         + "\n",

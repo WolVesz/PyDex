@@ -21,6 +21,7 @@ from pydex.state.ledger import (
     read_progress_ledger,
     read_repo_map,
     read_session_ledger,
+    read_validation_ledger,
     read_worktree_ledger,
     serialize_model_ledger,
     write_text_documents_atomically,
@@ -59,6 +60,7 @@ _LEDGER_READERS: dict[str, LedgerReader] = {
     "worktree-ledger": read_worktree_ledger,
     "integration-ledger": lambda path: read_model_ledger(path, IntegrationLedgerRecord),
     "notification-ledger": read_event_ledger,
+    "validation-ledger": read_validation_ledger,
 }
 
 

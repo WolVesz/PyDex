@@ -13,6 +13,7 @@ from typing import TypedDict
 from pydantic import ValidationError
 
 from pydex.codex_policy import CodexPolicyService
+from pydex.evidence import ValidationEvidenceService
 from pydex.mcp.models import (
     MCPInspectReport,
     MCPInstalledServer,
@@ -25,6 +26,7 @@ from pydex.mcp.models import (
 )
 from pydex.models.state import RepoMapRecord, StateSnapshot, WorkPacketRecord
 from pydex.paths import project_runtime_root, require_auxiliary_operator_python
+from pydex.state.layout import build_runtime_layout
 from pydex.state.ledger import read_progress_ledger, read_repo_map, write_text_documents_atomically
 from pydex.state.replay import materialize_current_packets
 from pydex.state.service import RuntimeStateService
@@ -550,6 +552,11 @@ class MCPService:
         snapshot = self.runtime.derive_current_views_read_only()
         if uri == "pydex://repo/project":
             codex_policy_report = CodexPolicyService(self.layout.project_root).inspect()
+            evidence = ValidationEvidenceService(
+                self.layout.project_root
+            ).posture_for_packets(
+                _current_evidence_packets(snapshot, self.runtime.layout.project_root)
+            )
             return {
                 "project_root": str(self.layout.project_root),
                 "runtime_root": str(self.layout.runtime_root),
@@ -559,6 +566,10 @@ class MCPService:
                 "codex_policy_status": codex_policy_report.status,
                 "codex_policy_blocked_reasons": list(codex_policy_report.blocked_reasons),
                 "codex_policy_workflow_profiles": dict(codex_policy_report.workflow_profiles),
+                "evidence_ready": evidence.evidence_ready,
+                "missing_evidence": evidence.missing_evidence,
+                "stale_evidence": evidence.stale_evidence,
+                "reusable_evidence": evidence.reusable_evidence,
             }
         if uri == "pydex://repo/entities":
             return {
@@ -866,6 +877,22 @@ def _normalized_path_parts(value: str) -> tuple[str, ...]:
 
     normalized = PurePosixPath(value.replace("\\", "/"))
     return tuple(part for part in normalized.parts if part not in {"", "."})
+
+
+def _current_evidence_packets(
+    snapshot: StateSnapshot,
+    project_root: Path,
+) -> list[WorkPacketRecord]:
+    """Return active and next-ready packets for scoped evidence posture."""
+
+    layout = build_runtime_layout(project_root)
+    progress = read_progress_ledger(layout.ledger_path("progress-ledger"))
+    packets = materialize_current_packets(snapshot, progress)
+    target_work_ids = [*snapshot.work.active_work_ids, *snapshot.work.blocked_work_ids]
+    if snapshot.work.next_ready_work_id is not None:
+        target_work_ids.append(snapshot.work.next_ready_work_id)
+    target_set = set(target_work_ids)
+    return [packet for packet in packets if packet.work_id in target_set]
 
 
 def _digest_rendered_text(payload: str) -> str:

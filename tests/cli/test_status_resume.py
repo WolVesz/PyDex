@@ -144,6 +144,12 @@ def test_status_rebuilds_from_canonical_ledgers_when_current_views_are_missing(
     payload = json.loads(result.stdout)
     assert payload["setup_required"] is False
     assert payload["next_ready_work_id"] == "work-020-operator-cli"
+    assert {
+        "evidence_ready",
+        "missing_evidence",
+        "stale_evidence",
+        "reusable_evidence",
+    } <= payload.keys()
 
 
 def test_resume_rebuilds_from_canonical_ledgers_when_current_views_are_missing(

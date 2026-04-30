@@ -281,6 +281,88 @@ def test_apply_creates_scaffold_and_runs_validation(
     assert "Build a Python CLI." in readme
 
 
+def test_apply_rejects_empty_validation_reuse_override(
+    initialize_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partial reuse override must not suppress the current validation harness."""
+
+    monkeypatch.setattr("pydex.initialize.service._resolve_uv_command_prefix", _uv_command)
+    context = InitializeContext(
+        plan_revision="plan-test",
+        next_ready_work_id="work-010-initialize-project",
+        target_outcome="Build a Python CLI.",
+        desired_final_output="A packaged CLI.",
+        purpose="Operators need a repeatable command surface.",
+        accepted_defaults=(),
+        worktree_policy="recommended",
+    )
+
+    def successful_run(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._run_command", successful_run)
+    service = InitializeRuntimeService(initialize_repo)
+    first_execution = service.apply(context)
+    assert first_execution.blocked_reasons == ()
+
+    def reused_venv_bootstrap(
+        **_: object,
+    ) -> tuple[tuple[CommandExecution, ...], tuple[str, ...]]:
+        return (
+            (
+                CommandExecution(
+                    name="create_venv",
+                    argv=("uv", "venv"),
+                    display="uv venv",
+                    returncode=0,
+                    stdout="Reusing existing repo-local `.venv`.",
+                    stderr="",
+                ),
+            ),
+            (),
+        )
+
+    executed_validation: list[str] = []
+
+    def record_validation(project_root: Path, command: InitializeCommand) -> CommandExecution:
+        del project_root
+        executed_validation.append(command.name)
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=0,
+            stdout="ok",
+            stderr="",
+        )
+
+    monkeypatch.setattr("pydex.initialize.service._bootstrap_toolchain", reused_venv_bootstrap)
+    monkeypatch.setattr("pydex.initialize.service._run_command", record_validation)
+
+    second_execution = service.apply(context, validation_results_override=tuple())
+
+    assert second_execution.created_files == ()
+    assert second_execution.updated_files == ()
+    assert executed_validation == [
+        "tests",
+        "lint",
+        "typecheck",
+        "dependency_audit",
+        "quality_gate",
+        "package_import",
+    ]
+    assert "Reused matching initialize validation evidence." not in second_execution.notes
+
+
 def test_apply_does_not_mutate_repo_when_prerequisite_toolchain_install_fails(
     initialize_repo: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -242,6 +242,21 @@ def _run_bootstrap(
                 config.desired_final_output,
                 "--purpose",
                 config.purpose,
+                "--target-user",
+                "PyDex extension operators",
+                "--primary-workflow",
+                (
+                    f"An operator runs the {config.scenario} workflow and receives the "
+                    "expected output."
+                ),
+                "--validation-expectation",
+                "Scenario tests prove the extension workflow and the baseline harness passes.",
+                "--failure-mode",
+                "Invalid inputs fail with clear recovery guidance and no partial output.",
+                "--architecture-assumption",
+                "Keep the extension Python-first and within the selected profile boundaries.",
+                "--autonomy-boundary",
+                "Ask before adding product surfaces, services, or dependencies outside the plan.",
                 "--json",
                 *[
                     item
@@ -621,7 +636,7 @@ def _run_suite(selected_scenarios: list[ExtensionScenario]) -> SuiteResult:
 
 
 def public_suite_summary(suite: SuiteResult) -> dict[str, Any]:
-    """Return the public-safe extension proof summary for release evidence."""
+    """Return the sanitized local extension proof summary."""
 
     return {
         "schema_version": PUBLIC_PROOF_SCHEMA_VERSION,
@@ -678,7 +693,7 @@ def main() -> int:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to write the public-safe JSON proof summary.",
+        help="Optional path to write the sanitized JSON proof summary.",
     )
     parser.add_argument(
         "--raw-output",

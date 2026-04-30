@@ -13,6 +13,7 @@ type PlanningProfile = Literal["cli", "api", "data", "ml"]
 type DraftStatus = Literal["needs_clarification", "drafted", "review_blocked"]
 type ReviewStatus = Literal["ready", "needs_clarification", "blocked"]
 type IssueSeverity = Literal["high", "medium", "low"]
+type ReadinessPosture = Literal["ready", "needs_clarification", "prototype_only"]
 
 
 def _empty_list() -> list[str]:
@@ -52,6 +53,12 @@ class PlanningRequest(BaseModel):
     purpose: str | None = None
     user_goal: str | None = None
     quality_bar: str | None = None
+    target_users: list[str] = Field(default_factory=_empty_list)
+    primary_workflows: list[str] = Field(default_factory=_empty_list)
+    failure_modes: list[str] = Field(default_factory=_empty_list)
+    validation_expectations: list[str] = Field(default_factory=_empty_list)
+    architecture_assumptions: list[str] = Field(default_factory=_empty_list)
+    autonomy_boundaries: list[str] = Field(default_factory=_empty_list)
     imperatives: list[str] = Field(default_factory=_empty_list)
     anti_goals: list[str] = Field(default_factory=_empty_list)
     success_criteria: list[str] = Field(default_factory=_empty_list)
@@ -60,6 +67,7 @@ class PlanningRequest(BaseModel):
     scope_constraints: list[str] = Field(default_factory=_empty_list)
     explicit_out_of_scope: list[str] = Field(default_factory=_empty_list)
     open_questions: list[str] = Field(default_factory=_empty_list)
+    prototype: bool = False
 
 
 class PlanQuestion(BaseModel):
@@ -71,6 +79,9 @@ class PlanQuestion(BaseModel):
     priority: int
     question: str
     reason: str
+    category: str = "intent"
+    materiality: str = "material"
+    blocks_execution: bool = True
 
 
 class IntentContract(BaseModel):
@@ -89,6 +100,12 @@ class IntentContract(BaseModel):
     anti_goals: list[str] = Field(default_factory=_empty_list)
     success_criteria: list[str] = Field(default_factory=_empty_list)
     quality_bar: str
+    target_users: list[str] = Field(default_factory=_empty_list)
+    primary_workflows: list[str] = Field(default_factory=_empty_list)
+    failure_modes: list[str] = Field(default_factory=_empty_list)
+    validation_expectations: list[str] = Field(default_factory=_empty_list)
+    architecture_assumptions: list[str] = Field(default_factory=_empty_list)
+    autonomy_boundaries: list[str] = Field(default_factory=_empty_list)
     acceptable_tradeoffs: list[str] = Field(default_factory=_empty_list)
     unacceptable_tradeoffs: list[str] = Field(default_factory=_empty_list)
     scope_constraints: list[str] = Field(default_factory=_empty_list)
@@ -96,6 +113,8 @@ class IntentContract(BaseModel):
     qa_scope_input: str
     accepted_defaults: list[str] = Field(default_factory=_empty_list)
     open_questions: list[str] = Field(default_factory=_empty_list)
+    material_open_questions: list[str] = Field(default_factory=_empty_list)
+    readiness_posture: ReadinessPosture = "needs_clarification"
     assumptions: list[str] = Field(default_factory=_empty_list)
     confidence: float
 
@@ -149,6 +168,7 @@ class PlanReviewReport(BaseModel):
     confidence: float
     verdict: str
     issues: list[PlanReviewIssue] = Field(default_factory=_empty_issue_list)
+    clarification_questions: list[PlanQuestion] = Field(default_factory=_empty_question_list)
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-compatible view of the review report."""
@@ -169,6 +189,10 @@ class PlanReviewReport(BaseModel):
             f"issue={issue.issue_id} [{issue.severity}] {issue.title}: {issue.rationale}"
             for issue in self.issues
         )
+        lines.extend(
+            f"clarification={question.field_name}: {question.question}"
+            for question in self.clarification_questions
+        )
         return lines
 
 
@@ -182,6 +206,8 @@ class PlanDraftReport(BaseModel):
     profile: PlanningProfile
     confidence: float
     wrote_state: bool
+    setup_required: bool = True
+    reused_setup_evidence: bool = False
     plan_revision: str | None = None
     decision_id: str | None = None
     next_ready_work_id: str | None = None
@@ -204,6 +230,8 @@ class PlanDraftReport(BaseModel):
             f"profile={self.profile}",
             f"confidence={self.confidence}",
             f"wrote_state={self.wrote_state}",
+            f"setup_required={self.setup_required}",
+            f"reused_setup_evidence={self.reused_setup_evidence}",
             f"plan_revision={self.plan_revision}",
             f"decision_id={self.decision_id}",
             f"next_ready_work_id={self.next_ready_work_id}",
@@ -234,6 +262,15 @@ class PlanShowReport(BaseModel):
     target_outcome: str | None = None
     desired_final_output: str | None = None
     purpose: str | None = None
+    target_users: list[str] = Field(default_factory=_empty_list)
+    primary_workflows: list[str] = Field(default_factory=_empty_list)
+    failure_modes: list[str] = Field(default_factory=_empty_list)
+    validation_expectations: list[str] = Field(default_factory=_empty_list)
+    architecture_assumptions: list[str] = Field(default_factory=_empty_list)
+    autonomy_boundaries: list[str] = Field(default_factory=_empty_list)
+    qa_scope_input: str | None = None
+    material_open_questions: list[str] = Field(default_factory=_empty_list)
+    readiness_posture: ReadinessPosture | None = None
     accepted_defaults: list[str] = Field(default_factory=_empty_list)
     open_questions: list[str] = Field(default_factory=_empty_list)
     assumptions: list[str] = Field(default_factory=_empty_list)
@@ -255,7 +292,25 @@ class PlanShowReport(BaseModel):
             f"target_outcome={self.target_outcome}",
             f"desired_final_output={self.desired_final_output}",
             f"purpose={self.purpose}",
+            f"readiness_posture={self.readiness_posture}",
         ]
+        lines.extend(f"target_user={user}" for user in self.target_users)
+        lines.extend(f"primary_workflow={workflow}" for workflow in self.primary_workflows)
+        lines.extend(f"failure_mode={failure_mode}" for failure_mode in self.failure_modes)
+        lines.extend(
+            f"validation_expectation={expectation}"
+            for expectation in self.validation_expectations
+        )
+        lines.extend(
+            f"architecture_assumption={assumption}"
+            for assumption in self.architecture_assumptions
+        )
+        lines.extend(f"autonomy_boundary={boundary}" for boundary in self.autonomy_boundaries)
+        if self.qa_scope_input:
+            lines.append(f"qa_scope_input={self.qa_scope_input}")
+        lines.extend(
+            f"material_open_question={question}" for question in self.material_open_questions
+        )
         lines.extend(f"default={default}" for default in self.accepted_defaults)
         lines.extend(f"open_question={question}" for question in self.open_questions)
         lines.extend(f"assumption={assumption}" for assumption in self.assumptions)

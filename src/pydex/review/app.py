@@ -7,9 +7,20 @@ from typing import Protocol, cast
 
 import typer
 
+from pydex.codex_policy import CodexPolicyService
 from pydex.review.service import ReviewWorkflowService
 
 app = typer.Typer(help="Inspect, prepare, and run the native PyDex review workflow.")
+ReuseOption = typer.Option(
+    True,
+    "--reuse/--no-reuse",
+    help="Allow reuse of matching successful validation evidence.",
+)
+ExplainReuseOption = typer.Option(
+    False,
+    "--explain-reuse",
+    help="Include evidence reuse posture in command output.",
+)
 
 
 class RenderableReport(Protocol):
@@ -35,6 +46,7 @@ def review_inspect(
 ) -> None:
     """Inspect the active or next-ready review packet and its derived scope."""
 
+    _require_codex_policy_ready()
     report = ReviewWorkflowService().inspect_current_review(work_id)
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
@@ -49,10 +61,17 @@ def review_prepare(
         help="Prepare a specific review packet instead of the active or next-ready packet.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    reuse: bool = ReuseOption,
+    explain_reuse: bool = ExplainReuseOption,
 ) -> None:
     """Run the pre-review harness and persist the current review bundle."""
 
-    report = ReviewWorkflowService().prepare_current_review(work_id)
+    _require_codex_policy_ready()
+    report = ReviewWorkflowService().prepare_current_review(
+        work_id,
+        reuse=reuse,
+        explain_reuse=explain_reuse,
+    )
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
         raise typer.Exit(code=1)
@@ -66,10 +85,17 @@ def review_run(
         help="Run review for a specific packet instead of the active or next-ready packet.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    reuse: bool = ReuseOption,
+    explain_reuse: bool = ExplainReuseOption,
 ) -> None:
     """Run one local review pass and persist the pass history."""
 
-    report = ReviewWorkflowService().run_current_review(work_id)
+    _require_codex_policy_ready()
+    report = ReviewWorkflowService().run_current_review(
+        work_id,
+        reuse=reuse,
+        explain_reuse=explain_reuse,
+    )
     _emit_report(report, json_output=json_output)
     if report.status != "clean":
         raise typer.Exit(code=1)
@@ -97,3 +123,17 @@ def _emit_report(report: object, *, json_output: bool) -> None:
         return
     for line in renderable.as_lines():
         typer.echo(line)
+
+
+def _require_codex_policy_ready() -> None:
+    """Fail review commands when project Codex policy blocks the local config."""
+
+    report = CodexPolicyService().inspect()
+    if report.status == "blocked":
+        reasons = "; ".join(report.blocked_reasons)
+        typer.secho(
+            f"Codex policy blocks review workflow: {reasons}",
+            err=True,
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(code=2)

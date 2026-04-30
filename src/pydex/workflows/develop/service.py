@@ -6,22 +6,35 @@ import ctypes
 import os
 import shlex
 import subprocess
+import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import uuid4
 
+from pydex.evidence import (
+    EvidencePosture,
+    ReuseDecision,
+    ValidationEvidenceService,
+    build_validation_command_spec,
+)
 from pydex.models.state import (
     DecisionRecord,
     ProgressRecord,
+    ReadinessContract,
     SessionRecord,
     StateSnapshot,
     WorkPacketRecord,
     WorkPacketUpdateRecord,
     WorkStatusRecord,
     WorktreeRecord,
+)
+from pydex.readiness import (
+    command_matches_requirement,
+    intent_ambiguity_blockers,
+    readiness_claimed,
 )
 from pydex.state.ledger import (
     read_decision_ledger,
@@ -85,6 +98,9 @@ class ValidationExecution:
     returncode: int
     stdout: str
     stderr: str
+    evidence_id: str | None = None
+    reused_from_evidence_id: str | None = None
+    evidence_status: str | None = None
 
 
 class DevelopWorkflowService:
@@ -92,11 +108,14 @@ class DevelopWorkflowService:
 
     def __init__(self, start: Path | None = None):
         self.runtime = RuntimeStateService(start)
+        self.validation_reuse_enabled = True
+        self.explain_reuse = False
+        self.reuse_explanations: list[str] = []
 
     def inspect_current_work(self, work_id: str | None = None) -> DevelopInspectReport:
         """Inspect the current or requested develop packet."""
 
-        context = self._resolve_context(work_id)
+        context = self._resolve_context(work_id, read_only=True)
         packet = context.packet
         blocked_reasons = list(context.blocked_reasons)
         if packet is not None and packet.status in _DONE_STATUSES:
@@ -107,6 +126,7 @@ class DevelopWorkflowService:
             status = "active"
         else:
             status = "ready"
+        posture = _evidence_posture(self.runtime.layout.project_root, packet)
         return DevelopInspectReport(
             status=status,
             project_root=str(self.runtime.layout.project_root),
@@ -137,6 +157,10 @@ class DevelopWorkflowService:
             changed_paths=context.changed_paths,
             blocked_reasons=blocked_reasons,
             notes=context.notes,
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
     def start_current_work(self, work_id: str | None = None) -> DevelopActionReport:
@@ -209,9 +233,17 @@ class DevelopWorkflowService:
             notes=notes,
         )
 
-    def validate_current_work(self, work_id: str | None = None) -> DevelopActionReport:
+    def validate_current_work(
+        self,
+        work_id: str | None = None,
+        *,
+        reuse: bool = True,
+        explain_reuse: bool = False,
+    ) -> DevelopActionReport:
         """Run the packet validation commands without changing the progress status."""
 
+        self.validation_reuse_enabled = reuse
+        self.explain_reuse = explain_reuse
         context = self._resolve_context(work_id, require_owned_checkout=True)
         if context.packet is None or context.blocked_reasons:
             return self._blocked_report(context, summary="Develop validation is blocked.")
@@ -229,6 +261,17 @@ class DevelopWorkflowService:
                 summary=f"{packet.work_id} is already complete.",
             )
         results, blocked_reasons = self._run_validation_commands(packet)
+        blocked_reasons.extend(
+            _readiness_completion_blockers(
+                packet,
+                results,
+                summary=None,
+                done_evidence=[],
+                project_root=self.runtime.layout.project_root,
+                changed_paths=context.changed_paths,
+            )
+        )
+        posture = _evidence_posture(self.runtime.layout.project_root, packet)
         timestamp = _utc_now()
         session_record = SessionRecord(
             timestamp=timestamp,
@@ -264,8 +307,17 @@ class DevelopWorkflowService:
             validation_state="failed" if blocked_reasons else "passed",
             next_ready_work_id=context.snapshot.work.next_ready_work_id,
             blocked_reasons=blocked_reasons,
-            notes=[*context.notes, *_quality_gate_notes(results)],
+            notes=[
+                *context.notes,
+                *_quality_gate_notes(results),
+                *_reuse_notes(results),
+                *self.reuse_explanations,
+            ],
             validation_results=[_command_report(result) for result in results],
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
     def complete_current_work(
@@ -274,9 +326,13 @@ class DevelopWorkflowService:
         summary: str,
         work_id: str | None = None,
         done_evidence: list[str] | None = None,
+        reuse: bool = True,
+        explain_reuse: bool = False,
     ) -> DevelopActionReport:
         """Complete the current or requested develop packet after validation passes."""
 
+        self.validation_reuse_enabled = reuse
+        self.explain_reuse = explain_reuse
         context = self._resolve_context(work_id, require_owned_checkout=True)
         if context.packet is None or context.blocked_reasons:
             return self._blocked_report(context, summary="Develop completion is blocked.")
@@ -324,6 +380,17 @@ class DevelopWorkflowService:
             )
 
         results, blocked_reasons = self._run_validation_commands(packet)
+        blocked_reasons.extend(
+            _readiness_completion_blockers(
+                packet,
+                results,
+                summary=summary,
+                done_evidence=list(done_evidence or []),
+                project_root=self.runtime.layout.project_root,
+                changed_paths=context.changed_paths,
+            )
+        )
+        posture = _evidence_posture(self.runtime.layout.project_root, packet)
         if blocked_reasons:
             timestamp = _utc_now()
             progress_records.append(
@@ -365,13 +432,27 @@ class DevelopWorkflowService:
                 validation_state="failed",
                 next_ready_work_id=snapshot.work.next_ready_work_id,
                 blocked_reasons=blocked_reasons,
-                notes=[*notes, *_quality_gate_notes(results)],
+                notes=[
+                    *notes,
+                    *_quality_gate_notes(results),
+                    *_reuse_notes(results),
+                    *self.reuse_explanations,
+                ],
                 validation_results=[_command_report(result) for result in results],
+                evidence_ready=posture.evidence_ready,
+                missing_evidence=posture.missing_evidence,
+                stale_evidence=posture.stale_evidence,
+                reusable_evidence=posture.reusable_evidence,
             )
 
         evidence = list(done_evidence or [])
         evidence.extend(
             f"Passed validation: {result.display}" for result in results if result.returncode == 0
+        )
+        evidence.extend(
+            f"Reused validation evidence: {result.reused_from_evidence_id} -> {result.display}"
+            for result in results
+            if result.reused_from_evidence_id is not None
         )
         timestamp = _utc_now()
         progress_records.append(
@@ -412,9 +493,18 @@ class DevelopWorkflowService:
             summary=summary,
             validation_state="passed",
             next_ready_work_id=snapshot.work.next_ready_work_id,
-            notes=[*notes, *_quality_gate_notes(results)],
+            notes=[
+                *notes,
+                *_quality_gate_notes(results),
+                *_reuse_notes(results),
+                *self.reuse_explanations,
+            ],
             done_evidence=evidence,
             validation_results=[_command_report(result) for result in results],
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
     def block_current_work(
@@ -586,8 +676,13 @@ class DevelopWorkflowService:
         *,
         require_develop_packet: bool = True,
         require_owned_checkout: bool = False,
+        read_only: bool = False,
     ) -> DevelopExecutionContext:
-        snapshot = self.runtime.derive_current_views()
+        snapshot = (
+            self.runtime.derive_current_views_read_only()
+            if read_only
+            else self.runtime.derive_current_views()
+        )
         progress = read_progress_ledger(self.runtime.layout.ledger_path("progress-ledger"))
         packets = self._current_packets(snapshot, progress)
         blocked_reasons: list[str] = []
@@ -620,6 +715,7 @@ class DevelopWorkflowService:
             blocked_reasons.append(
                 f"{target_packet.work_id} does not hand off through the native develop workflow."
             )
+        blocked_reasons.extend(intent_ambiguity_blockers(snapshot.intent))
         if not self._dependencies_satisfied(target_packet, snapshot):
             blocked_reasons.append(
                 f"{target_packet.work_id} has unresolved dependencies and cannot start yet."
@@ -856,12 +952,14 @@ class DevelopWorkflowService:
         self,
         packet: WorkPacketRecord,
     ) -> tuple[list[ValidationExecution], list[str]]:
+        self.reuse_explanations = []
         if not packet.validation_commands:
             return [], [f"{packet.work_id} has no validation commands to run."]
 
         results: list[ValidationExecution] = []
         blocked_reasons: list[str] = []
         uv_command_prefix = _resolve_uv_command_prefix(self.runtime.layout.project_root)
+        evidence_service = ValidationEvidenceService(self.runtime.layout.project_root)
         for index, display in enumerate(packet.validation_commands, start=1):
             argv = _materialize_validation_command(
                 _split_command(display),
@@ -869,6 +967,42 @@ class DevelopWorkflowService:
             )
             if argv is None:
                 return results, ["uv is not installed locally. Install it before validating."]
+            command_name = _validation_name(argv, index)
+            spec = build_validation_command_spec(
+                work_id=packet.work_id,
+                plan_revision=packet.plan_revision,
+                tier="packet",
+                command_name=command_name,
+                display=display,
+                argv=argv,
+                cwd=self.runtime.layout.project_root,
+                allowed_write_paths=list(packet.allowed_write_paths),
+                forbidden_write_paths=list(packet.forbidden_write_paths),
+                artifact_paths=_artifact_paths_for_command(command_name),
+            )
+            if self.validation_reuse_enabled:
+                decision = evidence_service.find_reusable(spec)
+                if self.explain_reuse:
+                    self.reuse_explanations.append(
+                        _reuse_decision_note(display=display, decision=decision)
+                    )
+                if decision.reusable:
+                    record = evidence_service.record_reuse(spec, decision)
+                    results.append(
+                        ValidationExecution(
+                            name=command_name,
+                            display=display,
+                            argv=argv,
+                            returncode=0,
+                            stdout="",
+                            stderr="",
+                            evidence_id=record.evidence_id,
+                            reused_from_evidence_id=record.reused_from_evidence_id,
+                            evidence_status=record.status,
+                        )
+                    )
+                    continue
+            started_at = time.monotonic()
             try:
                 completed = subprocess.run(
                     argv,
@@ -881,30 +1015,78 @@ class DevelopWorkflowService:
                 )
             except subprocess.TimeoutExpired as exc:
                 result = ValidationExecution(
-                    name=_validation_name(argv, index),
+                    name=command_name,
                     display=display,
                     argv=argv,
                     returncode=-9,
                     stdout=_command_output_text(exc.stdout),
                     stderr=f"Timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds.",
                 )
+                record = evidence_service.record_execution(
+                    spec,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    duration_seconds=time.monotonic() - started_at,
+                    status="blocked",
+                )
+                result = replace(
+                    result,
+                    evidence_id=record.evidence_id,
+                    evidence_status=record.status,
+                )
                 results.append(result)
                 blocked_reasons.append(_validation_failure_reason(result, display))
                 break
             except OSError as exc:
-                blocked_reasons.append(
-                    f"Could not start validation command `{display}`: {exc}"
+                result = ValidationExecution(
+                    name=command_name,
+                    display=display,
+                    argv=argv,
+                    returncode=-127,
+                    stdout="",
+                    stderr=f"Could not start validation command `{display}`: {exc}",
                 )
+                record = evidence_service.record_execution(
+                    spec,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    duration_seconds=time.monotonic() - started_at,
+                    status="blocked",
+                )
+                result = replace(
+                    result,
+                    evidence_id=record.evidence_id,
+                    evidence_status=record.status,
+                )
+                results.append(result)
+                blocked_reasons.append(result.stderr)
                 break
             result = ValidationExecution(
-                name=_validation_name(argv, index),
+                name=command_name,
                 display=display,
                 argv=argv,
                 returncode=completed.returncode,
                 stdout=completed.stdout[-_VALIDATION_OUTPUT_LIMIT:],
                 stderr=completed.stderr[-_VALIDATION_OUTPUT_LIMIT:],
             )
+            record = evidence_service.record_execution(
+                spec,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                duration_seconds=time.monotonic() - started_at,
+            )
+            result = replace(
+                result,
+                evidence_id=record.evidence_id,
+                evidence_status=record.status,
+            )
             results.append(result)
+            if record.status == "blocked":
+                blocked_reasons.append(_validation_evidence_blocked_reason(display))
+                break
             if completed.returncode != 0:
                 blocked_reasons.append(_validation_failure_reason(result, display))
                 break
@@ -930,7 +1112,7 @@ class DevelopWorkflowService:
             )
         except OSError:
             return [], [_GIT_STATUS_UNAVAILABLE_NOTE]
-        if completed.returncode != 0:
+        if completed.returncode != 0 or completed.stderr:
             return [], [
                 _GIT_STATUS_UNAVAILABLE_NOTE
             ]
@@ -979,6 +1161,7 @@ class DevelopWorkflowService:
         *,
         summary: str,
     ) -> DevelopActionReport:
+        posture = _evidence_posture(self.runtime.layout.project_root, context.packet)
         return DevelopActionReport(
             status="blocked",
             project_root=str(self.runtime.layout.project_root),
@@ -990,6 +1173,10 @@ class DevelopWorkflowService:
             next_ready_work_id=context.snapshot.work.next_ready_work_id,
             blocked_reasons=context.blocked_reasons,
             notes=context.notes,
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
 
@@ -1003,6 +1190,9 @@ def _command_report(result: ValidationExecution) -> DevelopCommandReport:
         returncode=result.returncode,
         stdout=result.stdout,
         stderr=result.stderr,
+        evidence_id=result.evidence_id,
+        reused_from_evidence_id=result.reused_from_evidence_id,
+        evidence_status=result.evidence_status,
     )
 
 
@@ -1012,6 +1202,231 @@ def _quality_gate_notes(results: Sequence[ValidationExecution]) -> list[str]:
     if any(result.name == "quality_gate" for result in results):
         return ["PyPlexity JSON artifact: .pydex/artifacts/pyplexity.json"]
     return []
+
+
+def _reuse_notes(results: Sequence[ValidationExecution]) -> list[str]:
+    """Return evidence reuse notes for public workflow reports."""
+
+    return [
+        f"Reused validation evidence {result.reused_from_evidence_id} for {result.display}."
+        for result in results
+        if result.reused_from_evidence_id is not None
+    ]
+
+
+def _reuse_decision_note(*, display: str, decision: ReuseDecision) -> str:
+    """Return one public explanation for a validation reuse decision."""
+
+    reason = "; ".join(decision.reasons) if decision.reasons else "No reason recorded."
+    prefix = "Reuse available" if decision.reusable else "Reuse unavailable"
+    return f"{prefix} for {display}: {reason}"
+
+
+def _evidence_posture(project_root: Path, packet: WorkPacketRecord | None) -> EvidencePosture:
+    """Return compact evidence posture for one optional develop packet."""
+
+    if packet is None:
+        return ValidationEvidenceService(project_root).posture_for_packets([])
+    return ValidationEvidenceService(project_root).posture_for_packets([packet])
+
+
+def _artifact_paths_for_command(command_name: str) -> list[str]:
+    """Return known artifact paths for validation commands that produce files."""
+
+    if command_name == "quality_gate":
+        return [".pydex/artifacts/pyplexity.json"]
+    return []
+
+
+def _readiness_completion_blockers(
+    packet: WorkPacketRecord,
+    results: Sequence[ValidationExecution],
+    *,
+    summary: str | None,
+    done_evidence: Sequence[str],
+    project_root: Path,
+    changed_paths: Sequence[str],
+) -> list[str]:
+    """Return readiness blockers for develop validation or completion."""
+
+    contract = packet.readiness_contract
+    summary_text = " ".join([summary or "", *done_evidence]).casefold()
+    if contract is None:
+        if readiness_claimed(summary_text):
+            return [
+                (
+                    f"{packet.work_id} has no readiness contract but the completion summary "
+                    "claims QA-ready, production-ready, business-ready, or guided UX status."
+                )
+            ]
+        return []
+    if contract.production_tier == "prototype" and readiness_claimed(summary_text):
+        return [
+            (
+                f"{packet.work_id} is marked prototype but the completion summary claims "
+                "QA-ready, production-ready, business-ready, or guided UX status."
+            )
+        ]
+    if contract.production_tier == "prototype":
+        return []
+
+    blockers: list[str] = []
+    satisfied_evidence_ids: set[str] = set()
+    missing_evidence_ids: set[str] = set()
+    evidence_ids = {requirement.evidence_id for requirement in contract.evidence_requirements}
+    if not contract.evidence_requirements:
+        blockers.append(f"{packet.work_id} has no mapped readiness evidence requirements.")
+    if not contract.journeys:
+        blockers.append(f"{packet.work_id} has no mapped readiness journeys.")
+    for requirement in contract.evidence_requirements:
+        command_ok = (
+            bool(requirement.validation_commands)
+            and any(
+                result.returncode == 0
+                and result.evidence_status in {"passed", "reused"}
+                and any(
+                    command_matches_requirement(command, result.display)
+                    for command in requirement.validation_commands
+                )
+                for result in results
+            )
+        )
+        artifact_ok = (
+            bool(requirement.artifact_paths)
+            and any(
+                _readiness_artifact_exists(
+                    project_root,
+                    path,
+                    changed_paths=changed_paths,
+                )
+                for path in requirement.artifact_paths
+            )
+        )
+        if not command_ok and not artifact_ok:
+            missing_evidence_ids.add(requirement.evidence_id)
+            blockers.append(
+                "Readiness evidence is missing or stale for "
+                f"{packet.work_id}:{requirement.evidence_id}."
+            )
+        else:
+            satisfied_evidence_ids.add(requirement.evidence_id)
+    if "ui" in contract.product_surfaces and not contract.journeys:
+        blockers.append(f"{packet.work_id} has UI readiness scope without journey evidence.")
+    for journey in contract.journeys:
+        if not journey.evidence_refs:
+            blockers.append(
+                f"{packet.work_id}:{journey.journey_id} has no mapped journey evidence."
+            )
+            continue
+        missing_refs = [ref for ref in journey.evidence_refs if ref not in evidence_ids]
+        if missing_refs:
+            blockers.append(
+                f"{packet.work_id}:{journey.journey_id} references unknown evidence "
+                f"{', '.join(missing_refs)}."
+            )
+            continue
+        stale_refs = [
+            ref
+            for ref in journey.evidence_refs
+            if ref not in satisfied_evidence_ids and ref not in missing_evidence_ids
+        ]
+        if stale_refs:
+            blockers.append(
+                f"{packet.work_id}:{journey.journey_id} references missing or stale "
+                f"evidence {', '.join(stale_refs)}."
+            )
+    if _requires_recovery_proof(contract) and not _has_recovery_proof(
+        contract,
+        results,
+        project_root=project_root,
+        changed_paths=changed_paths,
+    ):
+        blockers.append(f"{packet.work_id} has no mapped readiness recovery proof.")
+    return blockers
+
+
+def _readiness_artifact_exists(
+    project_root: Path,
+    path: str,
+    *,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Return whether a readiness artifact exists and belongs to the packet changes."""
+
+    normalized = path.strip().replace("\\", "/")
+    artifact_path = Path(normalized)
+    if artifact_path.is_absolute() or ".." in artifact_path.parts:
+        return False
+    changed = {entry.replace("\\", "/") for entry in changed_paths}
+    if any(marker in normalized for marker in ("*", "?", "[")):
+        for match in project_root.glob(normalized):
+            resolved_match = match.resolve(strict=False)
+            try:
+                resolved_match.relative_to(project_root.resolve(strict=False))
+            except ValueError:
+                continue
+            relative_match = match.relative_to(project_root).as_posix()
+            if match.is_file() and relative_match in changed:
+                return True
+        return False
+    resolved = (project_root / artifact_path).resolve(strict=False)
+    root = project_root.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return False
+    return resolved.is_file() and normalized in changed
+
+
+def _requires_recovery_proof(contract: ReadinessContract) -> bool:
+    """Return whether a readiness contract names error or recovery failure modes."""
+
+    text = " ".join(contract.failure_modes).casefold()
+    return "error" in text or "recover" in text or "recovery" in text
+
+
+def _has_recovery_proof(
+    contract: ReadinessContract,
+    results: Sequence[ValidationExecution],
+    *,
+    project_root: Path,
+    changed_paths: Sequence[str],
+) -> bool:
+    """Return whether mapped evidence appears to prove recovery behavior."""
+
+    for requirement in contract.evidence_requirements:
+        lowered = requirement.requirement.casefold()
+        if "error" not in lowered and "recover" not in lowered and "recovery" not in lowered:
+            continue
+        command_ok = any(
+            result.returncode == 0
+            and result.evidence_status in {"passed", "reused"}
+            and any(
+                command_matches_requirement(command, result.display)
+                for command in requirement.validation_commands
+            )
+            for result in results
+        )
+        artifact_ok = any(
+            _readiness_artifact_exists(
+                project_root,
+                path,
+                changed_paths=changed_paths,
+            )
+            for path in requirement.artifact_paths
+        )
+        if command_ok or artifact_ok:
+            return True
+    return False
+
+
+def _validation_evidence_blocked_reason(display: str) -> str:
+    """Return a fail-closed message for incomplete validation evidence."""
+
+    return (
+        f"Validation evidence for `{display}` could not be fingerprinted completely; "
+        "rerun after all required inputs and artifacts are available."
+    )
 
 
 def _revision_priority(record_revision: str | None, selected_revision: str | None) -> int:

@@ -18,6 +18,9 @@ PyDex now exposes the native initialize workflow through:
 - When PyDex shares the target `.venv/`, initialize checks project dependency constraints that would
   downgrade or remove PyDex runtime requirements and blocks before `uv sync` if they conflict.
 - A blocked initialize run exits nonzero and still emits structured JSON when `--json` is used.
+- `inspect` and `apply` report compact validation evidence posture. `apply` records post-init
+  validation in `.pydex/state/validation-ledger.jsonl`; the command accepts `--reuse/--no-reuse`
+  and `--explain-reuse` for parity with the validation-capable workflow surface.
 - If a valid repo-local `.venv/` already exists and matches the selected Python version, `apply`
   reuses it. If the version drifts, PyDex recreates the environment instead of silently reusing the
   wrong interpreter. If PyDex is currently running from that same `.venv/`, initialize blocks rather
@@ -69,8 +72,8 @@ Initialize writes PyPlexity output to:
 ```
 
 The generated config excludes runtime state, Codex adapter state, virtual environments, caches,
-build outputs, generated/vendor paths, and `docs/proofs/**` so the quality gate focuses on project
-source rather than local workflow byproducts.
+build outputs, generated/vendor paths, `docs/plans/**`, and `docs/proofs/**` so the quality gate
+focuses on project source rather than local workflow byproducts.
 
 ## Handoff Rule
 

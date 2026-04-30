@@ -674,7 +674,7 @@ def _write_bootstrap_ledgers(project_root: Path) -> None:
             "plan_revision": "pydex-plan-r2",
             "status": "accepted",
             "summary": "Current accepted plan revision.",
-            "authoritative_projection": "docs/plans/pydex-work-packets.md",
+            "authoritative_projection": "pydex plan show",
         },
         {
             "timestamp": "2026-04-11T14:29:17-06:00",

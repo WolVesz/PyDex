@@ -1,6 +1,8 @@
 """Python-first initialization helpers for PyDex."""
 
 from pydex.initialize.service import (
+    CommandExecution,
+    InitializeCommand,
     InitializeContext,
     InitializeExecution,
     InitializeInspection,
@@ -8,6 +10,8 @@ from pydex.initialize.service import (
 )
 
 __all__ = [
+    "CommandExecution",
+    "InitializeCommand",
     "InitializeContext",
     "InitializeExecution",
     "InitializeInspection",

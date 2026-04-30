@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -90,6 +91,7 @@ class CommandExecution:
     returncode: int
     stdout: str
     stderr: str
+    duration_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -258,6 +260,7 @@ class InitializeRuntimeService:
         context: InitializeContext,
         *,
         allow_toolchain_install: bool = False,
+        validation_results_override: tuple[CommandExecution, ...] | None = None,
     ) -> InitializeExecution:
         """Apply initialization and validate the resulting harness."""
 
@@ -394,13 +397,24 @@ class InitializeRuntimeService:
                 blocked_reasons=("uv is not installed locally.",),
             )
 
-        validation_results = tuple(
-            _run_command(
-                self.project_root,
-                _materialize_uv_command(command, uv_command_prefix),
+        if _can_reuse_validation_results(
+            validation_results_override,
+            validation_commands=inspection.validation_commands,
+            uv_command_prefix=uv_command_prefix,
+            created_files=created_files,
+            updated_files=updated_files,
+            toolchain_results=toolchain_results,
+        ):
+            validation_results = validation_results_override or tuple()
+            notes.append("Reused matching initialize validation evidence.")
+        else:
+            validation_results = tuple(
+                _run_command(
+                    self.project_root,
+                    _materialize_uv_command(command, uv_command_prefix),
+                )
+                for command in inspection.validation_commands
             )
-            for command in inspection.validation_commands
-        )
         failed_validation = [result for result in validation_results if result.returncode != 0]
         if failed_validation:
             blocked_reasons.append(
@@ -729,8 +743,62 @@ def _bootstrap_toolchain(
     return tuple(results), tuple(_dedupe_strings(blocked_reasons))
 
 
+def _can_reuse_validation_results(
+    validation_results_override: tuple[CommandExecution, ...] | None,
+    *,
+    validation_commands: tuple[InitializeCommand, ...],
+    uv_command_prefix: tuple[str, ...],
+    created_files: list[Path],
+    updated_files: list[Path],
+    toolchain_results: list[CommandExecution],
+) -> bool:
+    """Return whether initialization side effects left prior validation evidence valid."""
+
+    if validation_results_override is None or created_files or updated_files:
+        return False
+    if not all(_toolchain_result_is_existing_venv_reuse(result) for result in toolchain_results):
+        return False
+    if len(validation_results_override) != len(validation_commands):
+        return False
+    return all(
+        _matches_validation_command(result, command, uv_command_prefix)
+        for result, command in zip(
+            validation_results_override,
+            validation_commands,
+            strict=True,
+        )
+    )
+
+
+def _matches_validation_command(
+    result: CommandExecution,
+    command: InitializeCommand,
+    uv_command_prefix: tuple[str, ...],
+) -> bool:
+    """Return whether a reused result exactly matches the current validation command."""
+
+    materialized = _materialize_uv_command(command, uv_command_prefix)
+    return (
+        result.returncode == 0
+        and result.name == materialized.name
+        and result.display == materialized.display
+        and result.argv == materialized.argv
+    )
+
+
+def _toolchain_result_is_existing_venv_reuse(result: CommandExecution) -> bool:
+    """Return whether a toolchain result only observed an already-valid venv."""
+
+    return (
+        result.name == "create_venv"
+        and result.returncode == 0
+        and "Reusing existing repo-local `.venv`." in result.stdout
+    )
+
+
 def _run_command(project_root: Path, command: InitializeCommand) -> CommandExecution:
     environment = _command_environment(project_root, command)
+    started_at = time.monotonic()
     try:
         completed = subprocess.run(
             command.argv,
@@ -750,6 +818,17 @@ def _run_command(project_root: Path, command: InitializeCommand) -> CommandExecu
             returncode=-9,
             stdout=_command_output_text(exc.stdout),
             stderr=f"Timed out after {command.timeout_seconds} seconds.",
+            duration_seconds=time.monotonic() - started_at,
+        )
+    except OSError as exc:
+        return CommandExecution(
+            name=command.name,
+            argv=command.argv,
+            display=command.display,
+            returncode=-127,
+            stdout="",
+            stderr=f"Could not start initialize command `{command.display}`: {exc}",
+            duration_seconds=time.monotonic() - started_at,
         )
     return CommandExecution(
         name=command.name,
@@ -758,6 +837,7 @@ def _run_command(project_root: Path, command: InitializeCommand) -> CommandExecu
         returncode=completed.returncode,
         stdout=completed.stdout[-4000:],
         stderr=completed.stderr[-4000:],
+        duration_seconds=time.monotonic() - started_at,
     )
 
 
@@ -1807,6 +1887,7 @@ def _pyplexity_parent_block(preset: str) -> str:
         '  "site/**",\n'
         '  "vendor/**",\n'
         '  "generated/**",\n'
+        '  "docs/plans/**",\n'
         '  "docs/proofs/**",\n'
         "]\n"
         "overrides = [\n"

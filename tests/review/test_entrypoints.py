@@ -305,7 +305,9 @@ def test_run_validation_commands_convert_startup_failure_to_blocked_reason(
 
     results, blocked = service._run_validation_commands(packet)
 
-    assert results == []
+    assert len(results) == 1
+    assert results[0].returncode == -127
+    assert results[0].evidence_status == "blocked"
     assert "Could not start review validation command `missing-tool --check`" in blocked[0]
 
 

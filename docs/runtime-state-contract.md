@@ -11,6 +11,7 @@
     decision-log.jsonl
     repo-map.jsonl
     progress-ledger.jsonl
+    validation-ledger.jsonl
     worktree-ledger.jsonl
     integration-ledger.jsonl
     notification-ledger.jsonl
@@ -37,7 +38,28 @@
   - `work_status`
 - Deterministic replay prefers authoritative packet rows from the latest accepted `plan_revision` when they exist.
 - `work_packet_update` rows can supersede stale packet IDs without rewriting the original packet rows.
+- Validation evidence is stored in `validation-ledger.jsonl` and remains append-only. Reuse markers
+  are new rows that point back to the original evidence instead of mutating old records.
 - Compatibility with `.codex-memory/` is explicit and opt-in.
+
+## Validation Evidence
+
+Validation evidence records capture the command, argv, cwd, return code, tier, artifact paths, and
+a fingerprint over cheap local inputs such as Python runtime identity, project config, lockfiles,
+packet write boundaries, and matching tracked or untracked files. PyDex reuses evidence only when a
+prior successful record has the same fingerprint and the same or stronger tier. If fingerprinting is
+incomplete, reuse fails closed.
+
+Operators can inspect the ledger with:
+
+```powershell
+pydex evidence status --json
+pydex evidence explain <evidence-id-or-command>
+```
+
+Compact evidence posture appears in `pydex status`, `pydex doctor`, develop/review/initialize
+inspection reports, and the MCP `repo-intel` resource as `evidence_ready`, `missing_evidence`,
+`stale_evidence`, and `reusable_evidence`.
 
 ## Compatibility Bridge
 

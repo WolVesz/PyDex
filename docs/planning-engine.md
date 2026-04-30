@@ -5,6 +5,7 @@
 ## Supported Commands
 
 - `pydex plan draft`
+- `pydex plan followup`
 - `pydex plan show`
 - `pydex plan review`
 
@@ -12,10 +13,16 @@
 
 - `pydex plan draft` captures the request, selected Python profile, and any explicit intent
   inputs such as purpose, success criteria, imperatives, or anti-goals.
-- By default, PyDex surfaces the highest-value unresolved questions before it writes canonical
-  plan state.
-- `--accept-assumptions` allows the planning engine to proceed with explicit assumptions when
-  the remaining ambiguity is acceptable.
+- By default, PyDex surfaces material unresolved questions before it writes canonical plan state.
+  Production-grade work must identify target users, primary workflows, final output, acceptance
+  criteria, validation evidence, failure/recovery behavior, architecture assumptions, and autonomy
+  boundaries.
+- `--accept-assumptions` can only fill low-risk defaults. It does not bypass material ambiguity
+  that could change implementation, validation, architecture, scope, user acceptance, security,
+  data handling, or recovery behavior.
+- `--prototype` is the explicit escape hatch for exploratory work. Prototype plans can carry
+  unresolved material questions, but PyDex records `readiness_posture=prototype_only` and the work
+  must not be labeled QA-ready, customer-ready, release-ready, or production-ready.
 - `--preview` builds the intent contract, generated packets, and review result without mutating
   `.pydex/state` or `.codex-memory/`.
 - When a roadmap is already active, persisted drafting only updates the active revision when the
@@ -30,6 +37,9 @@
   roadmap revision.
 - If the active roadmap has no replayable current intent contract, PyDex also blocks preview and
   persisted drafting until that control-plane state is repaired.
+- `pydex plan followup` creates a new authoritative plan revision for post-completion work. It
+  carries prior state as context and starts at the first develop packet when setup evidence is fresh
+  and reusable, avoiding an unnecessary initialize packet.
 
 ## Generated Artifacts
 
@@ -53,12 +63,38 @@ The local review fails closed when:
 
 - intent confidence is too low
 - the desired final output or purpose is missing
+- unresolved material questions remain on a non-prototype intent
+- target users, primary workflows, validation evidence, failure/recovery behavior, architecture
+  assumptions, or autonomy boundaries are missing
+- a packet is not traceable to the accepted intent or lacks stop conditions
 - packets are too coarse to execute safely
 - initialize is not the first handoff
 - review is not the final handoff
 - packet write boundaries are missing
 - the baseline Python harness markers are missing
 - a parallel-safe claim lacks rationale, worker bounds, or an integration strategy
+- a packet claims User QA, production, business-ready, or guided-UX readiness without a
+  `ReadinessContract`
+- a QA-ready or production-ready packet lacks mapped validation or artifact evidence
+- a UI surface lacks observable user journeys
+- a data or upload surface lacks explicit input-validation and recovery evidence
+
+Socratic review is intentionally adversarial: it must answer whether an engineer could implement
+the plan without guessing and surface what a user, engineer, architect, QA reviewer, operator, or
+future maintainer would regret not knowing before work starts. Material critiques become blocking
+clarification questions.
+
+## Readiness Contracts
+
+Work packets can include a `readiness_contract` with:
+
+- `production_tier`: `prototype`, `qa_ready`, or `production_ready`
+- `product_surfaces`: `cli`, `api`, `ui`, `data`, `ml`, or `docs`
+- target users, observable journeys, evidence requirements, failure modes, and notes
+
+Prototype packets may be useful, but PyDex must not label them QA-ready. QA-ready and
+production-ready packets require evidence requirements mapped to packet validation commands or
+concrete artifact paths so static checks cannot masquerade as user-workflow proof.
 
 ## Python Defaults
 

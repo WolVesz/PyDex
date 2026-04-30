@@ -20,19 +20,28 @@ from pydex.cli.runtime import (
     resolve_scope,
     run_setup,
 )
+from pydex.codex_policy import CodexPolicyService
 from pydex.codex_policy.app import app as codex_app
 from pydex.config import (
     BridgeMode,
+    CodexWorkflowName,
     LoadedOperatorSettings,
     OperatorScope,
     load_operator_settings,
 )
+from pydex.evidence import ValidationEvidenceService
 from pydex.orchestration import TeamOrchestrationService
 from pydex.review.app import app as review_app
 from pydex.state.ledger import StateValidationError
 from pydex.workflows.develop import DevelopWorkflowService
 from pydex.workflows.initialize import InitializeWorkflowService
-from pydex.workflows.plan.models import PlanningProfile, PlanningRequest
+from pydex.workflows.initialize.models import InitializeRunReport
+from pydex.workflows.plan.models import (
+    PlanDraftReport,
+    PlanningProfile,
+    PlanningRequest,
+    PlanReviewReport,
+)
 from pydex.workflows.plan.service import PlanningService
 
 app = typer.Typer(
@@ -45,6 +54,7 @@ plan_app = typer.Typer(help="Create, inspect, and harden durable execution plans
 initialize_app = typer.Typer(help="Inspect or apply the Python-first initialize workflow.")
 develop_app = typer.Typer(help="Inspect or execute the native develop workflow.")
 team_app = typer.Typer(help="Inspect or provision conservative packet-based worker waves.")
+evidence_app = typer.Typer(help="Inspect validation evidence and reuse decisions.")
 app.add_typer(config_app, name="config")
 app.add_typer(codex_app, name="codex")
 app.add_typer(plan_app, name="plan")
@@ -52,6 +62,7 @@ app.add_typer(initialize_app, name="initialize")
 app.add_typer(develop_app, name="develop")
 app.add_typer(team_app, name="team")
 app.add_typer(review_app, name="review")
+app.add_typer(evidence_app, name="evidence")
 PROJECT_SCOPE_ONLY_MESSAGE = "PyDex currently supports only project scope on the root operator CLI."
 
 ScopeOption = Annotated[
@@ -118,6 +129,48 @@ QualityBarOption = Annotated[
     typer.Option(
         "--quality-bar",
         help="The required quality bar.",
+    ),
+]
+TargetUserOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--target-user",
+        help="Target user or operator whose workflow determines acceptance.",
+    ),
+]
+PrimaryWorkflowOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--primary-workflow",
+        help="Primary end-to-end workflow that must work.",
+    ),
+]
+FailureModeOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--failure-mode",
+        help="Edge case, failure mode, or recovery behavior that must be handled.",
+    ),
+]
+ValidationExpectationOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--validation-expectation",
+        help="Validation evidence expected for workflows or acceptance criteria.",
+    ),
+]
+ArchitectureAssumptionOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--architecture-assumption",
+        help="Architecture, integration, dependency, data, or design boundary.",
+    ),
+]
+AutonomyBoundaryOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--autonomy-boundary",
+        help="Decision the agent may make independently or must return to the user.",
     ),
 ]
 ImperativeOption = Annotated[
@@ -263,6 +316,20 @@ ForceOption = Annotated[
         help="Allow risky cleanup when closing a dirty or still-active worktree lane.",
     ),
 ]
+ReuseOption = Annotated[
+    bool,
+    typer.Option(
+        "--reuse/--no-reuse",
+        help="Allow reuse of matching successful validation evidence.",
+    ),
+]
+ExplainReuseOption = Annotated[
+    bool,
+    typer.Option(
+        "--explain-reuse",
+        help="Include evidence reuse posture in command output.",
+    ),
+]
 
 
 class ReportProtocol(Protocol):
@@ -403,6 +470,12 @@ def plan_draft(
     purpose: PurposeOption = None,
     user_goal: UserGoalOption = None,
     quality_bar: QualityBarOption = None,
+    target_user: TargetUserOption = None,
+    primary_workflow: PrimaryWorkflowOption = None,
+    failure_mode: FailureModeOption = None,
+    validation_expectation: ValidationExpectationOption = None,
+    architecture_assumption: ArchitectureAssumptionOption = None,
+    autonomy_boundary: AutonomyBoundaryOption = None,
     imperative: ImperativeOption = None,
     anti_goal: AntiGoalOption = None,
     success_criterion: SuccessCriterionOption = None,
@@ -419,6 +492,11 @@ def plan_draft(
             "high-value questions."
         ),
     ),
+    prototype: bool = typer.Option(
+        False,
+        "--prototype",
+        help="Mark the request as prototype-only so material ambiguity can remain explicit.",
+    ),
     preview: bool = typer.Option(
         False,
         "--preview",
@@ -428,6 +506,7 @@ def plan_draft(
 ) -> None:
     """Create a durable planning draft or surface the top missing intent questions."""
 
+    _require_codex_policy_ready("plan")
     planning_request = PlanningRequest(
         request=request,
         profile=cast(PlanningProfile, profile),
@@ -436,6 +515,12 @@ def plan_draft(
         purpose=purpose,
         user_goal=user_goal,
         quality_bar=quality_bar,
+        target_users=list(target_user or []),
+        primary_workflows=list(primary_workflow or []),
+        failure_modes=list(failure_mode or []),
+        validation_expectations=list(validation_expectation or []),
+        architecture_assumptions=list(architecture_assumption or []),
+        autonomy_boundaries=list(autonomy_boundary or []),
         imperatives=list(imperative or []),
         anti_goals=list(anti_goal or []),
         success_criteria=list(success_criterion or []),
@@ -444,6 +529,7 @@ def plan_draft(
         scope_constraints=list(scope_constraint or []),
         explicit_out_of_scope=list(out_of_scope or []),
         open_questions=list(open_question or []),
+        prototype=prototype,
     )
     report = _call_or_fail(
         lambda: PlanningService().draft_plan(
@@ -453,6 +539,7 @@ def plan_draft(
         )
     )
     _emit_report(report, json_output=json_output)
+    _exit_if_plan_draft_blocked(report)
 
 
 @plan_app.command("show")
@@ -465,14 +552,94 @@ def plan_show(
     _emit_report(report, json_output=json_output)
 
 
+@plan_app.command("followup")
+def plan_followup(
+    request: PlanRequestOption,
+    profile: PlanProfileOption,
+    target_outcome: TargetOutcomeOption = None,
+    desired_final_output: DesiredFinalOutputOption = None,
+    purpose: PurposeOption = None,
+    user_goal: UserGoalOption = None,
+    quality_bar: QualityBarOption = None,
+    target_user: TargetUserOption = None,
+    primary_workflow: PrimaryWorkflowOption = None,
+    failure_mode: FailureModeOption = None,
+    validation_expectation: ValidationExpectationOption = None,
+    architecture_assumption: ArchitectureAssumptionOption = None,
+    autonomy_boundary: AutonomyBoundaryOption = None,
+    imperative: ImperativeOption = None,
+    anti_goal: AntiGoalOption = None,
+    success_criterion: SuccessCriterionOption = None,
+    acceptable_tradeoff: AcceptableTradeoffOption = None,
+    unacceptable_tradeoff: UnacceptableTradeoffOption = None,
+    scope_constraint: ScopeConstraintOption = None,
+    out_of_scope: OutOfScopeOption = None,
+    open_question: OpenQuestionOption = None,
+    accept_assumptions: bool = typer.Option(
+        False,
+        "--accept-assumptions",
+        help="Proceed with explicit assumptions for a follow-up plan.",
+    ),
+    prototype: bool = typer.Option(
+        False,
+        "--prototype",
+        help="Mark the follow-up as prototype-only so material ambiguity can remain explicit.",
+    ),
+    preview: bool = typer.Option(
+        False,
+        "--preview",
+        help="Build the follow-up plan without writing canonical state.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Create a new follow-up plan revision after completed work."""
+
+    _require_codex_policy_ready("plan")
+    planning_request = PlanningRequest(
+        request=request,
+        profile=cast(PlanningProfile, profile),
+        target_outcome=target_outcome,
+        desired_final_output=desired_final_output,
+        purpose=purpose,
+        user_goal=user_goal,
+        quality_bar=quality_bar,
+        target_users=list(target_user or []),
+        primary_workflows=list(primary_workflow or []),
+        failure_modes=list(failure_mode or []),
+        validation_expectations=list(validation_expectation or []),
+        architecture_assumptions=list(architecture_assumption or []),
+        autonomy_boundaries=list(autonomy_boundary or []),
+        imperatives=list(imperative or []),
+        anti_goals=list(anti_goal or []),
+        success_criteria=list(success_criterion or []),
+        acceptable_tradeoffs=list(acceptable_tradeoff or []),
+        unacceptable_tradeoffs=list(unacceptable_tradeoff or []),
+        scope_constraints=list(scope_constraint or []),
+        explicit_out_of_scope=list(out_of_scope or []),
+        open_questions=list(open_question or []),
+        prototype=prototype,
+    )
+    report = _call_or_fail(
+        lambda: PlanningService().followup_plan(
+            planning_request,
+            accept_assumptions=accept_assumptions,
+            persist=not preview,
+        )
+    )
+    _emit_report(report, json_output=json_output)
+    _exit_if_plan_draft_blocked(report)
+
+
 @plan_app.command("review")
 def plan_review(
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Run the local Socratic hardening pass over the current canonical plan."""
 
+    _require_codex_policy_ready("plan_review")
     report = _call_or_fail(PlanningService().review_current_plan)
     _emit_report(report, json_output=json_output)
+    _exit_if_plan_review_blocked(report)
 
 
 @initialize_app.command("inspect")
@@ -481,6 +648,7 @@ def initialize_inspect(
 ) -> None:
     """Inspect the current project and report the native initialize posture."""
 
+    _require_codex_policy_ready("initialize")
     report = _call_or_fail(lambda: InitializeWorkflowService().inspect_current_project())
     _emit_report(report, json_output=json_output)
 
@@ -488,15 +656,22 @@ def initialize_inspect(
 @initialize_app.command("apply")
 def initialize_apply(
     allow_toolchain_install: AllowToolchainInstallOption = False,
+    reuse: ReuseOption = True,
+    explain_reuse: ExplainReuseOption = False,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Apply the Python-first initialize workflow and validate the local harness."""
 
-    report = _call_or_fail(
-        lambda: InitializeWorkflowService().apply_current_project(
+    _require_codex_policy_ready("initialize")
+
+    def run_initialize_apply() -> InitializeRunReport:
+        return InitializeWorkflowService().apply_current_project(
             allow_toolchain_install=allow_toolchain_install,
+            reuse=reuse,
+            explain_reuse=explain_reuse,
         )
-    )
+
+    report = _call_or_fail(run_initialize_apply)
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
         raise typer.Exit(code=1)
@@ -509,6 +684,7 @@ def develop_inspect(
 ) -> None:
     """Inspect the active or next-ready develop packet and its guardrails."""
 
+    _require_codex_policy_ready("develop")
     report = _call_or_fail(lambda: DevelopWorkflowService().inspect_current_work(work_id))
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
@@ -522,6 +698,7 @@ def develop_start(
 ) -> None:
     """Start the active or next-ready develop packet."""
 
+    _require_codex_policy_ready("develop")
     report = _call_or_fail(lambda: DevelopWorkflowService().start_current_work(work_id))
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
@@ -531,11 +708,20 @@ def develop_start(
 @develop_app.command("validate")
 def develop_validate(
     work_id: WorkIdOption = None,
+    reuse: ReuseOption = True,
+    explain_reuse: ExplainReuseOption = False,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Run the packet validation commands for the active develop lane."""
 
-    report = _call_or_fail(lambda: DevelopWorkflowService().validate_current_work(work_id))
+    _require_codex_policy_ready("develop")
+    report = _call_or_fail(
+        lambda: DevelopWorkflowService().validate_current_work(
+            work_id,
+            reuse=reuse,
+            explain_reuse=explain_reuse,
+        )
+    )
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
         raise typer.Exit(code=1)
@@ -546,15 +732,20 @@ def develop_complete(
     summary: ActionSummaryOption,
     work_id: WorkIdOption = None,
     done_evidence: DoneEvidenceOption = None,
+    reuse: ReuseOption = True,
+    explain_reuse: ExplainReuseOption = False,
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Complete the active develop packet after the harness passes."""
 
+    _require_codex_policy_ready("develop")
     report = _call_or_fail(
         lambda: DevelopWorkflowService().complete_current_work(
             summary=summary,
             work_id=work_id,
             done_evidence=list(done_evidence or []),
+            reuse=reuse,
+            explain_reuse=explain_reuse,
         )
     )
     _emit_report(report, json_output=json_output)
@@ -571,6 +762,7 @@ def develop_block(
 ) -> None:
     """Record a blocked develop state for the current packet."""
 
+    _require_codex_policy_ready("develop")
     report = _call_or_fail(
         lambda: DevelopWorkflowService().block_current_work(
             summary=summary,
@@ -594,6 +786,7 @@ def develop_decision(
 ) -> None:
     """Record a durable develop-time decision."""
 
+    _require_codex_policy_ready("develop")
     report = _call_or_fail(
         lambda: DevelopWorkflowService().record_decision(
             kind=kind,
@@ -616,6 +809,7 @@ def team_inspect(
 ) -> None:
     """Inspect the current conservative worker-wave posture."""
 
+    _require_codex_policy_ready("team")
     report = _call_or_fail(
         lambda: TeamOrchestrationService().inspect_current_wave(
             requested_work_ids=list(work_id or []),
@@ -635,6 +829,7 @@ def team_plan(
 ) -> None:
     """Plan the next conservative worker wave without provisioning it."""
 
+    _require_codex_policy_ready("team")
     report = _call_or_fail(
         lambda: TeamOrchestrationService().plan_current_wave(
             requested_work_ids=list(work_id or []),
@@ -654,6 +849,7 @@ def team_provision(
 ) -> None:
     """Provision worktrees for the current conservative worker wave."""
 
+    _require_codex_policy_ready("team")
     report = _call_or_fail(
         lambda: TeamOrchestrationService().provision_current_wave(
             requested_work_ids=list(work_id or []),
@@ -671,6 +867,7 @@ def team_status(
 ) -> None:
     """Show the current observed worktree lifecycle state."""
 
+    _require_codex_policy_ready("team")
     report = _call_or_fail(TeamOrchestrationService().worktree_status)
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
@@ -691,6 +888,7 @@ def team_close(
 ) -> None:
     """Close one provisioned worktree lane."""
 
+    _require_codex_policy_ready("team")
     report = _call_or_fail(
         lambda: TeamOrchestrationService().close_worktree(
             work_id=work_id,
@@ -700,6 +898,30 @@ def team_close(
     _emit_report(report, json_output=json_output)
     if report.status == "blocked":
         raise typer.Exit(code=1)
+
+
+@evidence_app.command("status")
+def evidence_status(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Show compact validation evidence posture."""
+
+    report = _call_or_fail(lambda: ValidationEvidenceService().inspect_status())
+    _emit_report(report, json_output=json_output)
+
+
+@evidence_app.command("explain")
+def evidence_explain(
+    selector: Annotated[
+        str,
+        typer.Argument(help="Evidence id, command name, or command display fragment."),
+    ],
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
+    """Explain validation evidence matching an id or command."""
+
+    report = _call_or_fail(lambda: ValidationEvidenceService().explain(selector))
+    _emit_report(report, json_output=json_output)
 
 
 def _call_or_fail[ReturnT](factory: Callable[[], ReturnT]) -> ReturnT:
@@ -723,6 +945,34 @@ def _emit_report(
         return
     for line in report.as_lines():
         typer.echo(line)
+
+
+def _exit_if_plan_draft_blocked(report: PlanDraftReport) -> None:
+    """Fail the shell gate when planning did not produce executable packets."""
+
+    if report.status != "drafted":
+        raise typer.Exit(code=1)
+
+
+def _exit_if_plan_review_blocked(report: PlanReviewReport) -> None:
+    """Fail the shell gate when Socratic plan review did not approve."""
+
+    if report.status != "ready":
+        raise typer.Exit(code=1)
+
+
+def _require_codex_policy_ready(workflow_name: CodexWorkflowName) -> None:
+    """Fail workflow commands when project Codex policy blocks the local config."""
+
+    report = _call_or_fail(lambda: CodexPolicyService().inspect())
+    if report.status == "blocked":
+        reasons = "; ".join(report.blocked_reasons)
+        profile_name = report.workflow_profiles.get(workflow_name)
+        _fail(
+            "Codex policy blocks this workflow"
+            + (f" ({workflow_name} -> {profile_name})" if profile_name else "")
+            + f": {reasons}"
+        )
 
 
 def _resolve_project_scope(

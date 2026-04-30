@@ -16,7 +16,10 @@ from pydex.models.state import (
 from pydex.state.ledger import write_model_ledgers_atomically
 from pydex.state.service import RuntimeStateService
 from pydex.workflows.plan import IntentContract, PlanningRequest, PlanningService
-from pydex.workflows.plan.service import active_roadmap_compatibility_allows_intent
+from pydex.workflows.plan.service import (
+    active_roadmap_compatibility_allows_intent,
+    active_roadmap_rebind_allows_intent,
+)
 
 
 @pytest.fixture()
@@ -174,8 +177,138 @@ def test_active_roadmap_compatibility_accepts_three_token_overlap() -> None:
     ) is True
 
 
-def test_persisted_replan_can_realign_drifted_intent_to_active_packets(planning_repo: Path) -> None:
-    """A compatible replan should recover from earlier same-revision intent drift."""
+def test_active_roadmap_rebind_rejects_material_contract_change() -> None:
+    """Same intent id is not enough when workflows or evidence decisions changed."""
+
+    current = _intent(
+        target_outcome="Refine the PyDex packaged runtime.",
+        desired_final_output="A packaged PyDex runtime.",
+        purpose="Improve the PyDex runtime.",
+    ).model_copy(
+        update={
+            "target_users": ["PyDex operators"],
+            "primary_workflows": ["Operator runs plan, develop, and review."],
+            "failure_modes": ["Ambiguity blocks execution."],
+            "validation_expectations": ["The baseline harness proves the workflow."],
+            "architecture_assumptions": ["Keep PyDex state-ledger backed."],
+            "autonomy_boundaries": ["Ask before adding product surfaces."],
+            "readiness_posture": "ready",
+        }
+    )
+    changed = current.model_copy(
+        update={
+            "primary_workflows": ["Billing operator exports invoices through an API."],
+        }
+    )
+
+    assert active_roadmap_rebind_allows_intent(current, changed) is False
+
+
+def test_active_roadmap_rebind_rejects_target_outcome_change() -> None:
+    """A changed deliverable cannot rebind even when secondary lists still match."""
+
+    current = _intent(
+        target_outcome="Build a packaged PyDex runtime.",
+        desired_final_output="A packaged PyDex runtime.",
+        purpose="Operators need a repeatable Python-first Codex runtime.",
+    ).model_copy(
+        update={
+            "target_users": ["PyDex operators"],
+            "primary_workflows": ["Operator runs plan, develop, and review."],
+            "failure_modes": ["Ambiguity blocks execution."],
+            "validation_expectations": ["The baseline harness proves the workflow."],
+            "architecture_assumptions": ["Keep PyDex state-ledger backed."],
+            "autonomy_boundaries": ["Ask before adding product surfaces."],
+            "readiness_posture": "ready",
+        }
+    )
+    changed = current.model_copy(
+        update={
+            "target_outcome": "Build a browser dashboard for PyDex runtime telemetry.",
+            "desired_final_output": "A browser dashboard for PyDex runtime telemetry.",
+            "purpose": "Operators need a UI telemetry surface.",
+        }
+    )
+
+    assert active_roadmap_rebind_allows_intent(current, changed) is False
+
+
+def test_active_roadmap_rebind_rejects_evidence_drift_with_shared_tokens() -> None:
+    """Token overlap must not hide changed validation obligations."""
+
+    current = _intent(
+        target_outcome="Build a packaged PyDex runtime.",
+        desired_final_output="A packaged PyDex runtime.",
+        purpose="Operators need a repeatable Python-first Codex runtime.",
+    ).model_copy(
+        update={
+            "target_users": ["PyDex operators"],
+            "primary_workflows": [
+                "A PyDex operator validates the workflow through focused tests."
+            ],
+            "success_criteria": ["The runtime works."],
+            "failure_modes": ["Ambiguous scope blocks before implementation starts."],
+            "validation_expectations": [
+                "The workflow is proven by focused tests and the baseline harness."
+            ],
+            "architecture_assumptions": ["Keep PyDex state-ledger backed."],
+            "autonomy_boundaries": ["Ask before adding product surfaces."],
+            "readiness_posture": "ready",
+        }
+    )
+    changed = current.model_copy(
+        update={
+            "validation_expectations": [
+                "The workflow is proven by screenshots and the baseline harness."
+            ],
+        }
+    )
+
+    assert active_roadmap_rebind_allows_intent(current, changed) is False
+
+
+def test_active_roadmap_rebind_allows_same_intent_refinement() -> None:
+    """Equivalent wording and default harness criteria should not force a new roadmap."""
+
+    current = _intent(
+        target_outcome="Ship PyDex.",
+        desired_final_output="A packaged PyDex runtime.",
+        purpose="Replace the skill-only workflow.",
+    ).model_copy(
+        update={
+            "user_goal": "Ship PyDex.",
+            "target_users": ["PyDex operators"],
+            "primary_workflows": [
+                "A PyDex operator plans, develops, and reviews a CLI-first Python project."
+            ],
+            "success_criteria": ["The runtime works."],
+            "failure_modes": ["Ambiguous scope blocks before implementation starts."],
+            "validation_expectations": [
+                "The workflow is proven by focused tests and the baseline harness."
+            ],
+            "architecture_assumptions": [
+                "Keep the runtime Python-first and state-ledger backed."
+            ],
+            "autonomy_boundaries": [
+                "Ask before adding new product surfaces or external dependencies."
+            ],
+            "readiness_posture": "ready",
+        }
+    )
+    refined = current.model_copy(
+        update={
+            "target_outcome": "Ship PyDex as a packaged runtime.",
+            "purpose": "Replace the skill-only workflow with the PyDex runtime.",
+            "user_goal": "Ship PyDex as a packaged runtime.",
+            "success_criteria": ["The runtime works.", "The harness passes."],
+        }
+    )
+
+    assert active_roadmap_rebind_allows_intent(current, refined) is True
+
+
+def test_persisted_replan_blocks_drifted_intent_rebind(planning_repo: Path) -> None:
+    """Active packets must not be rebound when the accepted intent is not decision-complete."""
 
     runtime = RuntimeStateService(planning_repo)
     runtime.ensure_layout()
@@ -371,21 +504,34 @@ def test_persisted_replan_can_realign_drifted_intent_to_active_packets(planning_
             ),
             desired_final_output="A packaged PyDex runtime.",
             purpose="Replace the skill-only workflow.",
+            target_users=["PyDex operators"],
+            primary_workflows=[
+                "A PyDex operator plans, develops, and reviews a CLI-first Python project."
+            ],
             success_criteria=["The runtime works.", "The harness passes."],
+            validation_expectations=[
+                "The workflow is proven by focused tests and the baseline harness."
+            ],
+            failure_modes=["Ambiguous scope blocks before implementation starts."],
+            architecture_assumptions=["Keep the runtime Python-first and state-ledger backed."],
+            autonomy_boundaries=[
+                "Ask before adding new product surfaces or external dependencies."
+            ],
         ),
         accept_assumptions=False,
         persist=True,
     )
 
-    assert report.status == "drafted"
-    assert report.wrote_state is True
+    assert report.status == "review_blocked"
+    assert report.wrote_state is False
+    assert report.review is not None
+    assert "PLAN-ROADMAP-003" in {issue.issue_id for issue in report.review.issues}
 
     snapshot = runtime.derive_current_views()
     assert snapshot.plan.plan_revision == "pydex-plan-r2"
-    assert snapshot.intent.decision_id == report.decision_id
+    assert snapshot.intent.decision_id == "dec-intent-contract-bad-rebind"
     assert snapshot.intent.source_timestamp is not None
-    assert snapshot.intent.source_timestamp > timestamp.replace(microsecond=1)
     assert snapshot.intent.target_outcome is not None
-    assert snapshot.intent.target_outcome.startswith("Build PyDex as a Python-first Codex runtime")
-    assert snapshot.intent.desired_final_output == "A packaged PyDex runtime."
+    assert snapshot.intent.target_outcome.startswith("Build a FastAPI service")
+    assert snapshot.intent.desired_final_output == "A FastAPI service for invoice export."
 

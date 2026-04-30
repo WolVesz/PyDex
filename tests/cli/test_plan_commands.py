@@ -10,6 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from pydex.cli import app
+from pydex.evidence import ValidationCommandSpec, ValidationEvidenceService
 from pydex.models.state import (
     DecisionRecord,
     PlanRevisionRecord,
@@ -18,6 +19,7 @@ from pydex.models.state import (
 )
 from pydex.state.ledger import write_model_ledgers_atomically
 from pydex.state.service import RuntimeStateService
+from pydex.toolchain import resolve_uv_command_prefix
 
 
 @pytest.fixture()
@@ -29,6 +31,25 @@ def plan_repo(tmp_path: Path) -> Path:
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "logging.yaml").write_text("version: 1\n", encoding="utf-8")
     return tmp_path
+
+
+def _material_plan_args() -> list[str]:
+    """Return CLI args that answer material production-grade planning questions."""
+
+    return [
+        "--target-user",
+        "billing operators",
+        "--primary-workflow",
+        "A billing operator runs the workflow and receives a validated invoice output.",
+        "--validation-expectation",
+        "Focused workflow tests prove the user journey and the baseline harness passes.",
+        "--failure-mode",
+        "Invalid input fails with clear recovery guidance and no partial output.",
+        "--architecture-assumption",
+        "Keep the runtime Python-first and avoid new external service dependencies.",
+        "--autonomy-boundary",
+        "Ask before adding product surfaces or dependencies beyond the accepted plan.",
+    ]
 
 
 def test_plan_draft_json_surfaces_missing_questions(
@@ -52,13 +73,19 @@ def test_plan_draft_json_surfaces_missing_questions(
         ],
     )
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     payload = json.loads(result.stdout)
     assert payload["status"] == "needs_clarification"
     assert [item["field_name"] for item in payload["questions"]] == [
+        "primary_workflows",
+        "target_users",
         "desired_final_output",
-        "purpose",
         "success_criteria",
+        "failure_modes",
+        "validation_expectations",
+        "architecture_assumptions",
+        "purpose",
+        "autonomy_boundaries",
     ]
 
 
@@ -88,6 +115,7 @@ def test_plan_draft_persists_and_show_reports_current_plan(
             "The CLI exports invoices from the configured source.",
             "--success-criterion",
             "The local harness passes before review.",
+            *_material_plan_args(),
             "--json",
         ],
     )
@@ -104,12 +132,56 @@ def test_plan_draft_persists_and_show_reports_current_plan(
     assert show_payload["plan_revision"] == draft_payload["plan_revision"]
     assert show_payload["next_ready_work_id"] == "work-010-initialize-project"
     assert show_payload["desired_final_output"] == "A packaged Typer CLI for invoice export."
+    assert show_payload["readiness_posture"] == "ready"
+    assert show_payload["target_users"] == ["billing operators"]
+    assert show_payload["primary_workflows"]
+    assert show_payload["failure_modes"]
+    assert show_payload["validation_expectations"]
+    assert show_payload["architecture_assumptions"]
+    assert show_payload["autonomy_boundaries"]
+    assert show_payload["qa_scope_input"]
 
     review_result = runner.invoke(app, ["plan", "review", "--json"])
 
     assert review_result.exit_code == 0
     review_payload = json.loads(review_result.stdout)
     assert review_payload["status"] == "ready"
+
+
+def test_plan_draft_blocks_fast_mode_policy(
+    plan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workflow commands should not proceed when Codex policy detects Fast mode."""
+
+    codex_config = plan_repo / "codex-config.toml"
+    codex_config.write_text('service_tier = "fast"\n', encoding="utf-8")
+    monkeypatch.setenv("PYDEX_CODEX_CONFIG_PATH", str(codex_config))
+    monkeypatch.chdir(plan_repo)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "plan",
+            "draft",
+            "--request",
+            "Build a Python CLI for invoice export.",
+            "--profile",
+            "cli",
+            "--desired-final-output",
+            "A packaged Typer CLI for invoice export.",
+            "--purpose",
+            "Operators need a repeatable export workflow.",
+            "--success-criterion",
+            "The CLI exports invoices from the configured source.",
+            *_material_plan_args(),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "Codex policy blocks this workflow" in result.stderr
+    assert "service_tier selects fast" in result.stderr
 
 
 def test_plan_draft_json_blocks_incompatible_active_roadmap(
@@ -291,11 +363,12 @@ def test_plan_draft_json_blocks_incompatible_active_roadmap(
             "The API serves invoice exports.",
             "--success-criterion",
             "The harness passes.",
+            *_material_plan_args(),
             "--json",
         ],
     )
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     payload = json.loads(result.stdout)
     assert payload["status"] == "review_blocked"
     assert payload["wrote_state"] is False
@@ -459,14 +532,103 @@ def test_plan_draft_json_blocks_active_roadmap_without_replayable_intent(
             "The runtime works.",
             "--success-criterion",
             "The harness passes.",
+            *_material_plan_args(),
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "review_blocked"
+    assert payload["wrote_state"] is False
+    assert payload["review"]["status"] == "blocked"
+    assert payload["review"]["issues"][0]["issue_id"] == "PLAN-ROADMAP-002"
+
+
+def test_plan_followup_json_reuses_setup_evidence(
+    plan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The follow-up command should start at develop when setup proof is fresh."""
+
+    allowed_write_paths = [
+        "pyproject.toml",
+        ".python-version",
+        ".gitignore",
+        "README.md",
+        "AGENTS.md",
+        "config/**",
+        "src/**",
+        "tests/**",
+    ]
+    validation_commands = [
+        ("tests", "uv run pytest --cov=src --cov-report=term-missing --cov-fail-under=95"),
+        ("typecheck", "uv run pyright"),
+        ("lint", "uv run ruff check ."),
+        ("dependency_audit", "uv run pip-audit ."),
+        (
+            "quality_gate",
+            "uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json",
+        ),
+    ]
+    service = ValidationEvidenceService(plan_repo)
+    uv_prefix = resolve_uv_command_prefix(untrusted_root=plan_repo) or ("uv",)
+    artifact = plan_repo / ".pydex" / "artifacts" / "pyplexity.json"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("{}", encoding="utf-8")
+    for command_name, display in validation_commands:
+        argv = [*uv_prefix, *display.split()[1:]]
+        service.record_execution(
+            ValidationCommandSpec(
+                work_id="work-010-initialize-project",
+                plan_revision=None,
+                tier="baseline",
+                command_name=command_name,
+                display=display,
+                argv=argv,
+                    cwd=plan_repo,
+                    allowed_write_paths=allowed_write_paths,
+                    forbidden_write_paths=[".pydex/state/**", ".codex-memory/**"],
+                    artifact_paths=(
+                        [".pydex/artifacts/pyplexity.json"]
+                        if command_name == "quality_gate"
+                        else []
+                    ),
+                ),
+            returncode=0,
+            stdout="passed",
+            stderr="",
+            duration_seconds=1.0,
+        )
+    monkeypatch.chdir(plan_repo)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "plan",
+            "followup",
+            "--request",
+            "Add a follow-up CLI workflow.",
+            "--profile",
+            "cli",
+            "--desired-final-output",
+            "A second packaged Typer CLI workflow.",
+            "--purpose",
+            "Operators need the follow-up workflow.",
+            "--success-criterion",
+            "The new CLI workflow works.",
+            "--success-criterion",
+            "The local harness passes before review.",
+            *_material_plan_args(),
+            "--preview",
             "--json",
         ],
     )
 
     assert result.exit_code == 0
     payload = json.loads(result.stdout)
-    assert payload["status"] == "review_blocked"
-    assert payload["wrote_state"] is False
-    assert payload["review"]["status"] == "blocked"
-    assert payload["review"]["issues"][0]["issue_id"] == "PLAN-ROADMAP-002"
+    assert payload["status"] == "drafted"
+    assert payload["setup_required"] is False
+    assert payload["reused_setup_evidence"] is True
+    assert payload["next_ready_work_id"] == "work-020-build-cli-surface"
 

@@ -11,19 +11,26 @@ from typing import Any, cast
 
 import pytest
 
+from pydex.evidence import ValidationCommandSpec, ValidationEvidenceService
 from pydex.models.state import (
+    AcceptanceEvidenceSpec,
     DecisionRecord,
     PlanRevisionRecord,
+    ReadinessContract,
+    UserJourneySpec,
     WorkPacketRecord,
+    WorkPacketUpdateRecord,
     WorkStatusRecord,
 )
 from pydex.review import ReviewWorkflowService
+from pydex.review import service as review_service_module
 from pydex.review.models import ReviewHistoryReport, ReviewInspectReport, ReviewRunReport
 from pydex.review.service import ReviewValidationExecution
 from pydex.state.ledger import (
     read_decision_ledger,
     read_progress_ledger,
     read_session_ledger,
+    read_validation_ledger,
     write_model_ledgers_atomically,
 )
 from pydex.state.service import RuntimeStateService
@@ -40,6 +47,7 @@ def _seed_review_runtime(
     review_dependencies: list[str] | None = None,
     review_allowed_write_paths: list[str] | None = None,
     review_forbidden_write_paths: list[str] | None = None,
+    readiness_contract: ReadinessContract | None = None,
 ) -> None:
     (project_root / "pyproject.toml").write_text("[project]\nname='sample-app'\n", encoding="utf-8")
     (project_root / "config").mkdir(parents=True, exist_ok=True)
@@ -82,8 +90,22 @@ def _seed_review_runtime(
                         target_outcome="Build the PyDex review runtime.",
                         desired_final_output="A review runtime with durable pass history.",
                         purpose="Operators need a first-class recursive review surface.",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator prepares and runs recursive review for a ready packet."
+                        ],
+                        failure_modes=["Unresolved scope or evidence gaps block review."],
+                        validation_expectations=["Focused review tests and baseline checks pass."],
+                        architecture_assumptions=[
+                            "Keep review state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening review scope or accepting scope creep."
+                        ],
                         qa_scope_input="Ship the native review runtime.",
                         accepted_defaults=["Use uv."],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.93,
                     )
                 ],
@@ -165,6 +187,7 @@ def _seed_review_runtime(
                             "Recursive review enforces harness gating.",
                             "Review reporting is durable and inspectable.",
                         ],
+                        readiness_contract=readiness_contract,
                     ),
                 ],
             ),
@@ -174,9 +197,88 @@ def _seed_review_runtime(
     runtime.write_current_views()
 
 
+def _append_ambiguous_intent(project_root: Path) -> None:
+    """Append an accepted intent with unresolved material planning questions."""
+
+    runtime = RuntimeStateService(project_root)
+    decision_path = runtime.layout.ledger_path("decision-log")
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decisions = read_decision_ledger(decision_path)
+    progress = read_progress_ledger(progress_path)
+    timestamp = datetime.now(tz=UTC)
+    decisions.append(
+        DecisionRecord(
+            timestamp=timestamp,
+            decision_id="dec-intent-ambiguous",
+            status="accepted",
+            kind="intent_contract",
+            plan_revision="plan-r1",
+            intent_id="intent-current",
+            problem_statement="Build the PyDex review runtime.",
+            target_outcome="Build the PyDex review runtime.",
+            desired_final_output="A review runtime with durable pass history.",
+            purpose="Operators need a first-class recursive review surface.",
+            material_open_questions=["Which reviewed workflow proves QA readiness?"],
+            readiness_posture="needs_clarification",
+            confidence=0.6,
+        )
+    )
+    progress.append(
+        PlanRevisionRecord(
+            timestamp=timestamp,
+            record_type="plan_revision",
+            plan_revision="plan-r1",
+            status="accepted",
+            summary="Accepted ambiguous test intent.",
+            authoritative_projection="test fixture",
+        )
+    )
+    write_model_ledgers_atomically([(decision_path, decisions), (progress_path, progress)])
+    runtime.write_current_views()
+
+
+def _append_legacy_intent_without_posture(project_root: Path) -> None:
+    """Append a legacy accepted intent that predates readiness posture."""
+
+    runtime = RuntimeStateService(project_root)
+    decision_path = runtime.layout.ledger_path("decision-log")
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    decisions = read_decision_ledger(decision_path)
+    progress = read_progress_ledger(progress_path)
+    timestamp = datetime.now(tz=UTC)
+    decisions.append(
+        DecisionRecord(
+            timestamp=timestamp,
+            decision_id="dec-intent-legacy",
+            status="accepted",
+            kind="intent_contract",
+            plan_revision="plan-r1",
+            intent_id="intent-current",
+            problem_statement="Build the PyDex review runtime.",
+            target_outcome="Build the PyDex review runtime.",
+            desired_final_output="A review runtime with durable pass history.",
+            purpose="Operators need a first-class recursive review surface.",
+            confidence=0.6,
+        )
+    )
+    progress.append(
+        PlanRevisionRecord(
+            timestamp=timestamp,
+            record_type="plan_revision",
+            plan_revision="plan-r1",
+            status="accepted",
+            summary="Accepted legacy test intent.",
+            authoritative_projection="test fixture",
+        )
+    )
+    write_model_ledgers_atomically([(decision_path, decisions), (progress_path, progress)])
+    runtime.write_current_views()
+
+
 def _passing_validation(
     _service: ReviewWorkflowService,
     _packet: WorkPacketRecord,
+    **_kwargs: object,
 ) -> tuple[list[ReviewValidationExecution], list[str]]:
     return [
         ReviewValidationExecution(
@@ -186,6 +288,8 @@ def _passing_validation(
             returncode=0,
             stdout="ok",
             stderr="",
+            evidence_id="ev-tests",
+            evidence_status="passed",
         ),
         ReviewValidationExecution(
             name="typecheck",
@@ -194,6 +298,8 @@ def _passing_validation(
             returncode=0,
             stdout="0 errors",
             stderr="",
+            evidence_id="ev-typecheck",
+            evidence_status="passed",
         ),
         ReviewValidationExecution(
             name="lint",
@@ -202,6 +308,8 @@ def _passing_validation(
             returncode=0,
             stdout="",
             stderr="",
+            evidence_id="ev-lint",
+            evidence_status="passed",
         ),
         ReviewValidationExecution(
             name="dependency_audit",
@@ -210,6 +318,8 @@ def _passing_validation(
             returncode=0,
             stdout="No known vulnerabilities",
             stderr="",
+            evidence_id="ev-dependency-audit",
+            evidence_status="passed",
         ),
     ], []
 
@@ -217,6 +327,7 @@ def _passing_validation(
 def _failing_validation(
     _service: ReviewWorkflowService,
     _packet: WorkPacketRecord,
+    **_kwargs: object,
 ) -> tuple[list[ReviewValidationExecution], list[str]]:
     return [
         ReviewValidationExecution(
@@ -400,6 +511,34 @@ def test_inspect_blocks_when_no_review_target_exists(tmp_path: Path) -> None:
     assert report.blocked_reasons == ["No review-target packet is currently active or ready."]
 
 
+def test_inspect_blocks_unresolved_material_plan_ambiguity(tmp_path: Path) -> None:
+    """Review should not run from an accepted plan with material ambiguity."""
+
+    _seed_review_runtime(tmp_path)
+    _append_ambiguous_intent(tmp_path)
+
+    report = ReviewWorkflowService(tmp_path).inspect_current_review()
+
+    assert report.status == "blocked"
+    assert any("unresolved material ambiguity" in reason for reason in report.blocked_reasons)
+    assert any(
+        "Which reviewed workflow proves QA readiness?" in reason
+        for reason in report.blocked_reasons
+    )
+
+
+def test_inspect_blocks_legacy_intent_without_readiness_posture(tmp_path: Path) -> None:
+    """Legacy accepted intents should fail closed until planning is refreshed."""
+
+    _seed_review_runtime(tmp_path)
+    _append_legacy_intent_without_posture(tmp_path)
+
+    report = ReviewWorkflowService(tmp_path).inspect_current_review()
+
+    assert report.status == "blocked"
+    assert any("missing a valid readiness posture" in reason for reason in report.blocked_reasons)
+
+
 def test_explicit_work_id_blocks_nonreview_packet(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -581,6 +720,7 @@ def test_run_reuses_one_resolved_context(
 
     def passing_validation(
         packet: WorkPacketRecord,
+        **_kwargs: object,
     ) -> tuple[list[ReviewValidationExecution], list[str]]:
         return _passing_validation(service, packet)
 
@@ -937,6 +1077,746 @@ def test_run_flags_single_out_of_scope_source_artifact(
     assert finding.artifact_paths == ["src/pydex/orchestration/server.py"]
 
 
+def test_run_blocks_qa_ready_ui_packet_without_journey_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A passing technical harness should not prove UI readiness by itself."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["ui"],
+            target_users=["operator"],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="ui-proof",
+                    requirement="Operator completes the UI workflow.",
+                    validation_commands=["uv run pytest tests/review -q"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-UI-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_qa_ready_cli_packet_without_journeys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review should require journeys for QA-ready packets on every surface."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["cli"],
+            target_users=["operator"],
+            journeys=[],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="cli-proof",
+                    requirement="Operator completes the CLI workflow.",
+                    validation_commands=["uv run pytest tests/review -q"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-JOURNEY-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_title_only_readiness_claim_without_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review should detect readiness claims in packet titles, not only goals."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+    )
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-049-review-runtime",
+            status="queued",
+            plan_revision="plan-r1",
+            title="User QA ready review",
+        )
+    )
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_ready_for_qa_title_without_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review readiness detection should catch ready-for-QA phrasing."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+    )
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-049-review-runtime",
+            status="queued",
+            plan_revision="plan-r1",
+            title="Review package ready for User QA",
+        )
+    )
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_title_only_readiness_claim_on_prototype_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prototype contracts must not silence QA-ready title claims."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="prototype",
+            product_surfaces=["cli"],
+            target_users=["operator"],
+        ),
+    )
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-049-review-runtime",
+            status="queued",
+            plan_revision="plan-r1",
+            title="User QA ready review",
+        )
+    )
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-PROTOTYPE-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_ui_journey_with_unsatisfied_evidence_refs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A journey must reference evidence that is actually satisfied."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["ui"],
+            target_users=["operator"],
+            journeys=[
+                UserJourneySpec(
+                    journey_id="ui-primary",
+                    actor="operator",
+                    goal="Complete the UI workflow.",
+                    steps=["Open the UI.", "Complete the happy path."],
+                    expected_outcome="The UI workflow succeeds.",
+                    evidence_refs=["browser-proof"],
+                )
+            ],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="browser-proof",
+                    requirement="Operator completes the UI workflow in a browser.",
+                    artifact_paths=["docs/browser-proof.md"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-JOURNEY-STALE-ui-primary" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_rejects_near_miss_command_mapped_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review command evidence matching should not accept prefix-sharing commands."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["cli"],
+            target_users=["operator"],
+            journeys=[
+                UserJourneySpec(
+                    journey_id="cli-tests",
+                    actor="operator",
+                    goal="Run the mapped tests.",
+                    steps=["Run mapped tests."],
+                    expected_outcome="The mapped tests pass.",
+                    evidence_refs=["mapped-tests"],
+                )
+            ],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="mapped-tests",
+                    requirement="Mapped command evidence exists.",
+                    validation_commands=["uv run pytest tests/ui"],
+                )
+            ],
+        ),
+    )
+
+    def near_miss_validation(
+        _service: ReviewWorkflowService,
+        _packet: WorkPacketRecord,
+        **_kwargs: object,
+    ) -> tuple[list[ReviewValidationExecution], list[str]]:
+        return [
+            ReviewValidationExecution(
+                name="tests",
+                display="uv run pytest tests/ui-extra",
+                argv=["uv", "run", "pytest", "tests/ui-extra"],
+                returncode=0,
+                stdout="ok",
+                stderr="",
+                evidence_id="ev-tests",
+                evidence_status="passed",
+            )
+        ], []
+
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", near_miss_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-MISSING-mapped-tests" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_unproven_error_recovery_readiness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Data or upload readiness needs explicit recovery proof, not only happy-path tests."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["data"],
+            target_users=["operator"],
+            failure_modes=["Bad CSV uploads must show recovery guidance."],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="happy-path",
+                    requirement="CSV upload happy path passes.",
+                    validation_commands=["uv run pytest tests/review -q"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-RECOVERY-001" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_missing_artifact_only_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review should not treat an absent artifact-only requirement as satisfied."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["cli"],
+            target_users=["operator"],
+            journeys=[
+                UserJourneySpec(
+                    journey_id="cli-docs",
+                    actor="operator",
+                    goal="Confirm operator documentation exists.",
+                    steps=["Open the operator proof."],
+                    expected_outcome="The proof artifact is present.",
+                )
+            ],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="operator-proof",
+                    requirement="Operator proof artifact exists.",
+                    artifact_paths=["docs/operator-proof.md"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-MISSING-operator-proof" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_blocks_stale_artifact_only_readiness_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing proof files should not satisfy readiness unless they are current."""
+
+    proof = tmp_path / "docs" / "operator-proof.md"
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    proof.write_text("old proof\n", encoding="utf-8")
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+        readiness_contract=ReadinessContract(
+            production_tier="qa_ready",
+            product_surfaces=["cli"],
+            target_users=["operator"],
+            journeys=[
+                UserJourneySpec(
+                    journey_id="cli-docs",
+                    actor="operator",
+                    goal="Confirm operator documentation exists.",
+                    steps=["Open the operator proof."],
+                    expected_outcome="The proof artifact is present.",
+                    evidence_refs=["operator-proof"],
+                )
+            ],
+            evidence_requirements=[
+                AcceptanceEvidenceSpec(
+                    evidence_id="operator-proof",
+                    requirement="Operator proof artifact exists.",
+                    artifact_paths=["docs/operator-proof.md"],
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    assert report.status == "needs_fixes"
+    assert "REVIEW-READINESS-MISSING-operator-proof" in {
+        finding.finding_id for finding in report.in_scope_findings
+    }
+
+
+def test_run_checks_readiness_contracts_across_release_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release review must not ignore readiness contracts on completed dependency packets."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+    )
+    runtime = RuntimeStateService(tmp_path)
+    progress_path = runtime.layout.ledger_path("progress-ledger")
+    progress = read_progress_ledger(progress_path)
+    progress.append(
+        WorkPacketUpdateRecord(
+            timestamp=datetime.now(tz=UTC),
+            record_type="work_packet_update",
+            work_id="work-048-develop-engine",
+            status="done",
+            plan_revision="plan-r1",
+            readiness_contract=ReadinessContract(
+                production_tier="qa_ready",
+                product_surfaces=["data"],
+                target_users=["operator"],
+                journeys=[
+                    UserJourneySpec(
+                        journey_id="data-upload",
+                        actor="operator",
+                        goal="Recover from a bad upload.",
+                        steps=["Upload malformed data.", "Read recovery guidance."],
+                        expected_outcome="The operator can correct the input.",
+                        evidence_refs=["data-recovery"],
+                    )
+                ],
+                failure_modes=["Bad uploads require recovery guidance."],
+                evidence_requirements=[
+                    AcceptanceEvidenceSpec(
+                        evidence_id="data-recovery",
+                        requirement="Bad upload recovery is proven.",
+                        artifact_paths=["docs/data-recovery-proof.md"],
+                    )
+                ],
+            ),
+        )
+    )
+    decision_path = runtime.layout.ledger_path("decision-log")
+    session_path = runtime.layout.ledger_path("session-ledger")
+    write_model_ledgers_atomically(
+        [
+            (decision_path, read_decision_ledger(decision_path)),
+            (progress_path, progress),
+            (session_path, read_session_ledger(session_path)),
+        ]
+    )
+    runtime.write_current_views()
+    monkeypatch.setattr(ReviewWorkflowService, "_run_validation_commands", _passing_validation)
+
+    report = ReviewWorkflowService(tmp_path).run_current_review("work-049-review-runtime")
+
+    finding_ids = {finding.finding_id for finding in report.in_scope_findings}
+    assert report.status == "needs_fixes"
+    assert (
+        "REVIEW-READINESS-MISSING-data-recovery-WORK-048-DEVELOP-ENGINE"
+        in finding_ids
+    )
+
+
+def test_review_reuse_fingerprints_completed_dependency_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review reuse should stale when completed dependency artifacts change."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+    )
+
+    def uv_command(_project_root: Path) -> tuple[str, ...]:
+        del _project_root
+        return ("uv",)
+
+    monkeypatch.setattr(
+        review_service_module,
+        "_resolve_uv_command_prefix",
+        uv_command,
+    )
+    service = ReviewWorkflowService(tmp_path)
+    context = service._resolve_context("work-049-review-runtime")
+    assert context.packet is not None
+    dependency_packet = context.scope_packets[0]
+    packet = context.packet.model_copy(
+        update={"validation_commands": ["uv run pytest tests/review -q"]}
+    )
+    allowed_paths, forbidden_paths = review_service_module._validation_scope_paths(
+        [dependency_packet, packet]
+    )
+    ValidationEvidenceService(tmp_path).record_execution(
+        ValidationCommandSpec(
+            work_id=packet.work_id,
+            plan_revision=packet.plan_revision,
+            tier="full",
+            command_name="tests",
+            display="uv run pytest tests/review -q",
+            argv=["uv", "run", "pytest", "tests/review", "-q"],
+            cwd=tmp_path,
+            allowed_write_paths=allowed_paths,
+            forbidden_write_paths=forbidden_paths,
+            artifact_paths=[],
+        ),
+        returncode=0,
+        stdout="passed",
+        stderr="",
+        duration_seconds=1.0,
+    )
+    (tmp_path / "src" / "pydex" / "review" / "service.py").write_text(
+        '"""changed dependency artifact"""\n',
+        encoding="utf-8",
+    )
+    subprocess_calls = 0
+
+    def fake_run(*_args: object, **_kwargs: object) -> object:
+        nonlocal subprocess_calls
+        subprocess_calls += 1
+        return type(
+            "Completed",
+            (),
+            {"returncode": 0, "stdout": "ok", "stderr": ""},
+        )()
+
+    monkeypatch.setattr(review_service_module.subprocess, "run", fake_run)
+
+    results, blocked_reasons = service._run_validation_commands(
+        packet,
+        scope_packets=[dependency_packet, packet],
+    )
+
+    assert blocked_reasons == []
+    assert subprocess_calls == 1
+    assert results[0].evidence_status == "passed"
+
+
+def test_review_validation_reuses_matching_dependency_scope_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review reuse should match the same combined scope used for recording."""
+
+    _seed_review_runtime(
+        tmp_path,
+        review_allowed_write_paths=["docs/**"],
+        review_forbidden_write_paths=[],
+    )
+
+    def uv_command(_project_root: Path) -> tuple[str, ...]:
+        del _project_root
+        return ("uv",)
+
+    monkeypatch.setattr(
+        review_service_module,
+        "_resolve_uv_command_prefix",
+        uv_command,
+    )
+    service = ReviewWorkflowService(tmp_path)
+    context = service._resolve_context("work-049-review-runtime")
+    assert context.packet is not None
+    packet = context.packet.model_copy(
+        update={"validation_commands": ["uv run pytest tests/review -q"]}
+    )
+    allowed_paths, forbidden_paths = review_service_module._validation_scope_paths(
+        [*context.scope_packets[:-1], packet]
+    )
+    original = ValidationEvidenceService(tmp_path).record_execution(
+        ValidationCommandSpec(
+            work_id=packet.work_id,
+            plan_revision=packet.plan_revision,
+            tier="full",
+            command_name="tests",
+            display="uv run pytest tests/review -q",
+            argv=["uv", "run", "pytest", "tests/review", "-q"],
+            cwd=tmp_path,
+            allowed_write_paths=allowed_paths,
+            forbidden_write_paths=forbidden_paths,
+            artifact_paths=[],
+        ),
+        returncode=0,
+        stdout="passed",
+        stderr="",
+        duration_seconds=1.0,
+    )
+
+    def fail_if_run(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("fresh review evidence should have been reused")
+
+    monkeypatch.setattr(review_service_module.subprocess, "run", fail_if_run)
+    service.explain_reuse = True
+    scoped_packets = [*context.scope_packets[:-1], packet]
+    posture = review_service_module._evidence_posture(tmp_path, scoped_packets)
+    results, blocked_reasons = service._run_validation_commands(
+        packet,
+        scope_packets=scoped_packets,
+    )
+
+    assert posture.evidence_ready is True
+    assert posture.reusable_evidence == 1
+    assert blocked_reasons == []
+    assert results[0].evidence_status == "reused"
+    assert results[0].reused_from_evidence_id == original.evidence_id
+    assert service.reuse_explanations == [
+        (
+            "Reuse available for uv run pytest tests/review -q: "
+            "Prior successful validation evidence matches the current fingerprint."
+        )
+    ]
+
+
+def test_review_validation_startup_error_records_blocked_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review startup failures should still leave blocked evidence for diagnostics."""
+
+    _seed_review_runtime(tmp_path)
+
+    def uv_command(_project_root: Path) -> tuple[str, ...]:
+        del _project_root
+        return ("uv",)
+
+    monkeypatch.setattr(
+        review_service_module,
+        "_resolve_uv_command_prefix",
+        uv_command,
+    )
+
+    def fake_run(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError("missing executable")
+
+    monkeypatch.setattr(review_service_module.subprocess, "run", fake_run)
+    service = ReviewWorkflowService(tmp_path)
+    packet = service._resolve_context("work-049-review-runtime").packet
+    assert packet is not None
+    packet = packet.model_copy(update={"validation_commands": ["missing-tool --check"]})
+
+    results, blocked_reasons = service._run_validation_commands(packet)
+    ledger = read_validation_ledger(
+        RuntimeStateService(tmp_path).layout.ledger_path("validation-ledger")
+    )
+
+    assert len(results) == 1
+    assert results[0].evidence_status == "blocked"
+    assert "Could not start review validation command" in blocked_reasons[0]
+    assert ledger[-1].status == "blocked"
+
+
+def test_review_validation_blocks_incomplete_current_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review should fail closed when a successful command omits required artifacts."""
+
+    _seed_review_runtime(tmp_path)
+
+    def uv_command(_project_root: Path) -> tuple[str, ...]:
+        del _project_root
+        return ("uv",)
+
+    monkeypatch.setattr(
+        review_service_module,
+        "_resolve_uv_command_prefix",
+        uv_command,
+    )
+
+    def fake_run(*_args: object, **_kwargs: object) -> object:
+        return type(
+            "Completed",
+            (),
+            {"returncode": 0, "stdout": "quality gate passed", "stderr": ""},
+        )()
+
+    monkeypatch.setattr(review_service_module.subprocess, "run", fake_run)
+    service = ReviewWorkflowService(tmp_path)
+    packet = service._resolve_context("work-049-review-runtime").packet
+    assert packet is not None
+    packet = packet.model_copy(
+        update={
+            "validation_commands": [
+                (
+                    "uv run pyplexity check --format text --json-out "
+                    ".pydex/artifacts/pyplexity.json"
+                )
+            ]
+        }
+    )
+
+    results, blocked_reasons = service._run_validation_commands(packet)
+
+    assert results[0].returncode == 0
+    assert results[0].evidence_status == "blocked"
+    assert blocked_reasons == [
+        (
+            "Validation evidence for `uv run pyplexity check --format text --json-out "
+            ".pydex/artifacts/pyplexity.json` could not be fingerprinted completely; "
+            "rerun after all required inputs and artifacts are available."
+        )
+    ]
+
+
 def test_run_surfaces_semantic_python_findings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1213,6 +2093,7 @@ def test_run_flags_missing_harness_markers_as_in_scope(
     def tests_only_validation(
         _service: ReviewWorkflowService,
         _packet: WorkPacketRecord,
+        **_kwargs: object,
     ) -> tuple[list[ReviewValidationExecution], list[str]]:
         return [
             ReviewValidationExecution(

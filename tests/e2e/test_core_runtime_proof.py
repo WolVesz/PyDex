@@ -13,6 +13,8 @@ import pytest
 
 from scripts.run_core_runtime_proof import _safe_public_text
 
+pytestmark = pytest.mark.slow
+
 PROOF_TEST_TIMEOUT_SECONDS = 30 * 60
 
 
@@ -81,13 +83,6 @@ def _command_by_name(payload: dict[str, object], name: str) -> dict[str, object]
     raise AssertionError(f"Missing command record for {name!r}.")
 
 
-def _command_names(payload: dict[str, object]) -> list[str]:
-    """Return the recorded proof command names in order."""
-
-    commands = cast(list[dict[str, object]], payload["commands"])
-    return [cast(str, entry["name"]) for entry in commands]
-
-
 def _json_stdout(entry: dict[str, object]) -> dict[str, Any]:
     """Parse one command record stdout as JSON."""
 
@@ -95,7 +90,7 @@ def _json_stdout(entry: dict[str, object]) -> dict[str, Any]:
 
 
 def test_public_text_sanitizer_redacts_generic_local_paths() -> None:
-    """Public proof summaries should not depend on one local username or path style."""
+    """Sanitized proof summaries should not depend on one local username or path style."""
 
     backslash = "\\"
     samples = (
@@ -129,23 +124,67 @@ def test_public_text_sanitizer_redacts_generic_local_paths() -> None:
         assert "alice" not in sanitized
 
 
-def _core_proof_summary(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return the stable portions of a core proof payload."""
+def _assert_public_command_summaries(commands: object) -> None:
+    """Assert public proof commands expose only stable command facts."""
 
-    current_work = cast(dict[str, Any], payload["current_views"].get("work", {}))
-    return {
-        "schema_version": payload["schema_version"],
-        "scenario": payload["scenario"],
-        "success": payload["success"],
-        "failure_reason": payload["failure_reason"],
-        "command_names": _command_names(payload),
-        "proof_notes": payload["proof_notes"],
-        "current_work": {
-            "next_ready_work_id": current_work.get("next_ready_work_id"),
-            "blocked_work_ids": current_work.get("blocked_work_ids"),
-            "done_work_ids": current_work.get("done_work_ids"),
-        },
-    }
+    assert isinstance(commands, list)
+    for command in cast(list[dict[str, object]], commands):
+        assert set(command) == {"name", "returncode"}
+        assert isinstance(command["name"], str)
+        assert isinstance(command["returncode"], int)
+
+
+def _assert_public_setup_contracts(contracts: object) -> None:
+    """Assert setup contract summaries stay sanitized and stable."""
+
+    assert isinstance(contracts, list)
+    for contract in cast(list[dict[str, object]], contracts):
+        assert set(contract) == {
+            "status",
+            "toolchain_status",
+            "uv_command_present",
+            "blocked_reasons",
+            "toolchain_actions",
+        }
+        assert contract["status"] in {"ready", "blocked"}
+        assert isinstance(contract["uv_command_present"], bool)
+        assert isinstance(contract["blocked_reasons"], list)
+        for action in cast(list[dict[str, object]], contract["toolchain_actions"]):
+            assert set(action) == {"name", "display", "returncode"}
+
+
+def _assert_public_workflow_statuses(statuses: object) -> None:
+    """Assert workflow summaries do not leak raw process details."""
+
+    assert isinstance(statuses, dict)
+    for status in cast(dict[str, dict[str, object]], statuses).values():
+        for key in ("repo_root", "wheel_path", "stdout", "stderr", "argv", "cwd"):
+            assert key not in status
+        validation_results = status.get("validation_results")
+        if isinstance(validation_results, list):
+            for result in cast(list[dict[str, object]], validation_results):
+                assert set(result) == {"name", "display", "returncode"}
+        toolchain_results = status.get("toolchain_results")
+        if isinstance(toolchain_results, list):
+            for result in cast(list[dict[str, object]], toolchain_results):
+                assert set(result) == {"name", "display", "returncode"}
+
+
+def _assert_public_core_proof_payload(payload: dict[str, Any], scenario: str) -> None:
+    """Assert generated proof summaries replace the old repo-carried fixtures."""
+
+    assert payload["schema_version"] == 1
+    assert payload["scenario"] == scenario
+    assert payload["success"] is True
+    assert payload["failure_reason"] is None
+    for key in ("repo_root", "wheel_path", "suite_commands", "parsed_reports"):
+        assert key not in payload
+    serialized = json.dumps(payload)
+    for key in ("repo_root", "wheel_path", "stdout", "stderr", "argv", "cwd"):
+        assert f'"{key}"' not in serialized
+    _assert_public_command_summaries(payload["commands"])
+    _assert_public_setup_contracts(payload["setup_contracts"])
+    _assert_public_workflow_statuses(payload["workflow_statuses"])
 
 
 def test_consumer_command_env_scrubs_pydex_and_virtualenv_overrides(
@@ -235,15 +274,17 @@ def test_core_runtime_proof_surfaces_blocked_review_state(tmp_path: Path) -> Non
         "VIRTUAL_ENV=" in cast(str, entry["stderr"])
         for entry in cast(list[dict[str, object]], raw_payload["commands"])
     )
-    committed = cast(
-        dict[str, Any],
-        json.loads(
-            (_repo_root() / "docs" / "proofs" / "work-050-blocked-review-proof.json").read_text(
-                encoding="utf-8"
-            )
-        ),
+    _assert_public_core_proof_payload(payload, "blocked-review")
+    blocked_status = cast(
+        dict[str, object],
+        cast(dict[str, object], payload["workflow_statuses"])[
+            "review_inspect_before_develop"
+        ],
     )
-    assert _core_proof_summary(payload) == _core_proof_summary(committed)
+    assert blocked_status["status"] == "blocked"
+    assert blocked_status["blocked_reasons"] == [
+        "No review-target packet is currently active or ready."
+    ]
 
 
 def test_core_runtime_proof_passes_full_cli_workflow(tmp_path: Path) -> None:
@@ -324,12 +365,10 @@ def test_core_runtime_proof_passes_full_cli_workflow(tmp_path: Path) -> None:
     current_work = current_views["current-work"]
     assert current_work["next_ready_work_id"] is None
     assert current_work["blocked_work_ids"] == []
-    committed = cast(
-        dict[str, Any],
-        json.loads(
-            (_repo_root() / "docs" / "proofs" / "work-050-full-cli-proof.json").read_text(
-                encoding="utf-8"
-            )
-        ),
+    _assert_public_core_proof_payload(payload, "full-cli")
+    workflow_statuses = cast(dict[str, dict[str, object]], payload["workflow_statuses"])
+    assert workflow_statuses["review_run"]["status"] == "clean"
+    assert (
+        workflow_statuses["status_after_initialize"]["next_ready_work_id"]
+        == "work-020-build-cli-surface"
     )
-    assert _core_proof_summary(payload) == _core_proof_summary(committed)

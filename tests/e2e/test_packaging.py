@@ -239,6 +239,8 @@ def test_sdist_excludes_runtime_state_and_local_codex_artifacts(tmp_path: Path) 
     assert not any("/.codex/" in name for name in members)
     assert not any("/.pydex/" in name for name in members)
     assert not any("/dist/" in name for name in members)
+    assert not any("/docs/plans/" in name for name in members)
+    assert not any("/docs/proofs/" in name for name in members)
     assert not any(name.endswith("stale-local-artifact.txt") for name in members)
     _assert_sdist_text_members_are_public_safe(archives[-1])
 

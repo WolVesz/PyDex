@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
+from pydex.evidence import ValidationCommandSpec, ValidationEvidenceService
 from pydex.models.state import (
     DecisionRecord,
     PlanRevisionRecord,
+    ReadinessContract,
     SessionRecord,
     WorkPacketRecord,
     WorkPacketUpdateRecord,
@@ -22,6 +25,7 @@ from pydex.state.ledger import (
     write_model_ledgers_atomically,
 )
 from pydex.state.service import RuntimeStateService
+from pydex.toolchain import resolve_uv_command_prefix
 from pydex.workflows import plan as planning_package
 from pydex.workflows.plan import (
     IntentContract,
@@ -35,6 +39,19 @@ from pydex.workflows.plan import (
 )
 
 
+class _ReadyPydexIntentFields(TypedDict):
+    """Typed material fields for ready PyDex roadmap fixtures."""
+
+    target_users: list[str]
+    primary_workflows: list[str]
+    failure_modes: list[str]
+    validation_expectations: list[str]
+    architecture_assumptions: list[str]
+    autonomy_boundaries: list[str]
+    material_open_questions: list[str]
+    readiness_posture: str
+
+
 @pytest.fixture()
 def planning_repo(tmp_path: Path) -> Path:
     """Create a minimal PyDex-shaped repository root for planning tests."""
@@ -44,6 +61,117 @@ def planning_repo(tmp_path: Path) -> Path:
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "logging.yaml").write_text("version: 1\n", encoding="utf-8")
     return tmp_path
+
+
+def _record_full_initialize_evidence(project_root: Path) -> None:
+    """Record reusable evidence for every generated initialize validation command."""
+
+    allowed_write_paths = [
+        "pyproject.toml",
+        ".python-version",
+        ".gitignore",
+        "README.md",
+        "AGENTS.md",
+        "config/**",
+        "src/**",
+        "tests/**",
+    ]
+    validation_commands = [
+        ("tests", "uv run pytest --cov=src --cov-report=term-missing --cov-fail-under=95"),
+        ("typecheck", "uv run pyright"),
+        ("lint", "uv run ruff check ."),
+        ("dependency_audit", "uv run pip-audit ."),
+        (
+            "quality_gate",
+            "uv run pyplexity check --format text --json-out .pydex/artifacts/pyplexity.json",
+        ),
+    ]
+    service = ValidationEvidenceService(project_root)
+    uv_prefix = resolve_uv_command_prefix(untrusted_root=project_root) or ("uv",)
+    artifact = project_root / ".pydex" / "artifacts" / "pyplexity.json"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("{}", encoding="utf-8")
+    for command_name, display in validation_commands:
+        argv = [*uv_prefix, *display.split()[1:]]
+        service.record_execution(
+            ValidationCommandSpec(
+                work_id="work-010-initialize-project",
+                plan_revision=None,
+                tier="baseline",
+                command_name=command_name,
+                display=display,
+                argv=argv,
+                cwd=project_root,
+                allowed_write_paths=allowed_write_paths,
+                forbidden_write_paths=[".pydex/state/**", ".codex-memory/**"],
+                artifact_paths=(
+                    [".pydex/artifacts/pyplexity.json"]
+                    if command_name == "quality_gate"
+                    else []
+                ),
+            ),
+            returncode=0,
+            stdout="passed",
+            stderr="",
+            duration_seconds=1.0,
+        )
+
+
+def _complete_planning_request(**updates: object) -> PlanningRequest:
+    """Return a production-grade planning request with material ambiguity answered."""
+
+    data: dict[str, object] = {
+        "request": "Build a Python CLI for invoice export.",
+        "profile": "cli",
+        "desired_final_output": "A packaged Typer CLI for invoice export.",
+        "purpose": "Operators need a repeatable export workflow.",
+        "target_users": ["billing operators"],
+        "primary_workflows": [
+            "A billing operator runs the export command and receives a validated invoice file."
+        ],
+        "success_criteria": [
+            "The CLI can export invoices from the configured source.",
+            "The local harness passes before review.",
+        ],
+        "validation_expectations": [
+            "Focused CLI tests prove the invoice export workflow and the baseline harness passes."
+        ],
+        "failure_modes": [
+            "Invalid input paths produce clear recovery guidance without partial output."
+        ],
+        "architecture_assumptions": [
+            "Use a Typer CLI with Python-first configuration and no external service dependency."
+        ],
+        "autonomy_boundaries": [
+            "The agent may choose implementation details within the plan, but must ask before "
+            "adding new product surfaces or dependencies."
+        ],
+    }
+    data.update(updates)
+    return PlanningRequest.model_validate(data)
+
+
+def _ready_pydex_intent_fields() -> _ReadyPydexIntentFields:
+    """Return material intent fields for legacy roadmap fixtures."""
+
+    return {
+        "target_users": ["PyDex operators"],
+        "primary_workflows": [
+            "A PyDex operator plans, develops, and reviews a CLI-first Python project."
+        ],
+        "failure_modes": ["Ambiguous scope blocks before implementation starts."],
+        "validation_expectations": [
+            "The workflow is proven by focused tests and the baseline harness."
+        ],
+        "architecture_assumptions": [
+            "Keep the runtime Python-first and state-ledger backed."
+        ],
+        "autonomy_boundaries": [
+            "Ask before adding new product surfaces or external dependencies."
+        ],
+        "material_open_questions": [],
+        "readiness_posture": "ready",
+    }
 
 
 def test_draft_plan_returns_high_value_questions_by_default(planning_repo: Path) -> None:
@@ -63,9 +191,15 @@ def test_draft_plan_returns_high_value_questions_by_default(planning_repo: Path)
     assert report.status == "needs_clarification"
     assert report.wrote_state is False
     assert [question.field_name for question in report.questions] == [
+        "primary_workflows",
+        "target_users",
         "desired_final_output",
-        "purpose",
         "success_criteria",
+        "failure_modes",
+        "validation_expectations",
+        "architecture_assumptions",
+        "purpose",
+        "autonomy_boundaries",
     ]
 
 
@@ -75,16 +209,7 @@ def test_draft_plan_persists_intent_and_packets_when_ready(planning_repo: Path) 
     service = PlanningService(planning_repo)
 
     report = service.draft_plan(
-        PlanningRequest(
-            request="Build a Python CLI for invoice export.",
-            profile="cli",
-            desired_final_output="A packaged Typer CLI for invoice export.",
-            purpose="Operators need a repeatable export workflow.",
-            success_criteria=[
-                "The CLI can export invoices from the configured source.",
-                "The local harness passes before review.",
-            ],
-        ),
+        _complete_planning_request(),
         accept_assumptions=False,
         persist=True,
     )
@@ -111,12 +236,24 @@ def test_draft_plan_persists_intent_and_packets_when_ready(planning_repo: Path) 
         "work-020-build-cli-surface",
         "work-030-review-and-harden-cli",
     ]
+    harden_packet = next(
+        record
+        for record in progress
+        if isinstance(record, WorkPacketRecord)
+        and record.work_id == "work-030-review-and-harden-cli"
+    )
+    assert harden_packet.readiness_contract is not None
+    assert harden_packet.readiness_contract.production_tier == "prototype"
+    assert {
+        requirement.evidence_id
+        for requirement in harden_packet.readiness_contract.evidence_requirements
+    } == {"harness-green", "operator-docs"}
     snapshot = RuntimeStateService(planning_repo).derive_current_views()
     assert snapshot.work.next_ready_work_id == "work-010-initialize-project"
 
 
-def test_draft_plan_persists_assumptions_in_decision_log(planning_repo: Path) -> None:
-    """Accepted assumption-based drafts should preserve assumptions durably."""
+def test_accept_assumptions_cannot_bypass_material_ambiguity(planning_repo: Path) -> None:
+    """Production-grade planning should not convert material unknowns into assumptions."""
 
     service = PlanningService(planning_repo)
 
@@ -129,13 +266,234 @@ def test_draft_plan_persists_assumptions_in_decision_log(planning_repo: Path) ->
         persist=True,
     )
 
-    assert report.status == "drafted"
+    assert report.status == "needs_clarification"
     assert report.assumptions
-
-    decisions = read_decision_ledger(
+    assert report.wrote_state is False
+    assert report.intent is not None
+    assert report.intent.readiness_posture == "needs_clarification"
+    assert read_decision_ledger(
         RuntimeStateService(planning_repo).layout.ledger_path("decision-log")
+    ) == []
+
+
+def test_prototype_plan_can_carry_material_questions_explicitly(planning_repo: Path) -> None:
+    """Prototype work can proceed with visible ambiguity but is not readiness-approved."""
+
+    report = PlanningService(planning_repo).draft_plan(
+        PlanningRequest(
+            request="Spike a Python CLI for invoice export.",
+            profile="cli",
+            prototype=True,
+        ),
+        accept_assumptions=True,
+        persist=False,
     )
-    assert decisions[-1].assumptions == report.assumptions
+
+    assert report.status == "drafted"
+    assert report.intent is not None
+    assert report.intent.readiness_posture == "prototype_only"
+    assert report.intent.material_open_questions
+    assert any("Prototype-only planning" in assumption for assumption in report.assumptions)
+
+
+def test_followup_plan_starts_at_develop_when_setup_evidence_is_reusable(
+    planning_repo: Path,
+) -> None:
+    """Follow-up planning should not force initialize when fresh setup proof exists."""
+
+    _record_full_initialize_evidence(planning_repo)
+
+    report = PlanningService(planning_repo).followup_plan(
+        _complete_planning_request(
+            request="Add a second CLI workflow after setup is proven.",
+            desired_final_output="A second packaged Typer CLI workflow.",
+            purpose="Operators need the follow-up workflow.",
+            success_criteria=[
+                "The new CLI workflow works.",
+                "The local harness passes before review.",
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is False
+    assert report.reused_setup_evidence is True
+    assert report.next_ready_work_id == "work-020-build-cli-surface"
+    assert [packet.work_id for packet in report.packets] == [
+        "work-020-build-cli-surface",
+        "work-030-review-and-harden-cli",
+    ]
+
+
+def test_followup_plan_requires_initialize_when_setup_evidence_is_stale(
+    planning_repo: Path,
+) -> None:
+    """Changed setup inputs should stale initialize evidence and force setup again."""
+
+    _record_full_initialize_evidence(planning_repo)
+    (planning_repo / "pyproject.toml").write_text(
+        "[project]\nname='sample-app'\ndescription='changed'\n",
+        encoding="utf-8",
+    )
+
+    report = PlanningService(planning_repo).followup_plan(
+        _complete_planning_request(
+            request="Add a second CLI workflow after setup inputs changed.",
+            desired_final_output="A second packaged Typer CLI workflow.",
+            purpose="Operators need the follow-up workflow.",
+            success_criteria=[
+                "The new CLI workflow works.",
+                "The local harness passes before review.",
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is True
+    assert report.reused_setup_evidence is False
+    assert report.next_ready_work_id == "work-010-initialize-project"
+
+
+def test_followup_plan_requires_initialize_when_request_mentions_setup_change(
+    planning_repo: Path,
+) -> None:
+    """Fresh setup evidence should not skip initialize when new setup work is requested."""
+
+    _record_full_initialize_evidence(planning_repo)
+
+    report = PlanningService(planning_repo).followup_plan(
+        _complete_planning_request(
+            request="Add a CLI workflow and update pyproject dependencies for the toolchain.",
+            desired_final_output="A CLI workflow with updated package configuration.",
+            purpose="Operators need the follow-up workflow.",
+            success_criteria=[
+                "The new CLI workflow works.",
+                "The dependency configuration is updated.",
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is True
+    assert report.reused_setup_evidence is True
+    assert report.next_ready_work_id == "work-010-initialize-project"
+
+
+def test_followup_plan_requires_initialize_when_profile_changes(
+    planning_repo: Path,
+) -> None:
+    """Reusable CLI setup evidence should not skip initialize for a new API surface."""
+
+    service = PlanningService(planning_repo)
+    baseline = service.draft_plan(
+        _complete_planning_request(),
+        accept_assumptions=False,
+        persist=True,
+    )
+    assert baseline.status == "drafted"
+    _record_full_initialize_evidence(planning_repo)
+
+    report = service.followup_plan(
+        _complete_planning_request(
+            request="Add a FastAPI invoice export endpoint.",
+            profile="api",
+            desired_final_output="A FastAPI service for invoice export.",
+            purpose="Operators need an API endpoint for invoice export.",
+            target_users=["billing API operators"],
+            primary_workflows=[
+                "A billing operator calls the API and receives a validated invoice export."
+            ],
+            validation_expectations=[
+                "Focused API tests prove the endpoint and the baseline harness passes."
+            ],
+            architecture_assumptions=[
+                "Use FastAPI with typed boundaries and explicit async behavior."
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is True
+    assert report.reused_setup_evidence is True
+    assert report.next_ready_work_id == "work-010-initialize-project"
+
+
+def test_followup_plan_does_not_treat_product_config_wording_as_setup_change(
+    planning_repo: Path,
+) -> None:
+    """Domain wording about runtime/config should not force initialize by itself."""
+
+    _record_full_initialize_evidence(planning_repo)
+
+    report = PlanningService(planning_repo).followup_plan(
+        _complete_planning_request(
+            request="Add a runtime behavior screen for the CLI product.",
+            desired_final_output="A CLI workflow that displays package configuration data.",
+            purpose="Operators need to inspect product environment behavior.",
+            success_criteria=[
+                "The product configuration view works.",
+                "The local harness passes before review.",
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is False
+    assert report.next_ready_work_id == "work-020-build-cli-surface"
+
+
+def test_followup_plan_does_not_treat_unrelated_evidence_as_setup(
+    planning_repo: Path,
+) -> None:
+    """Follow-up planning should only skip initialize for reusable initialize evidence."""
+
+    ValidationEvidenceService(planning_repo).record_execution(
+        ValidationCommandSpec(
+            work_id="work-020-build-cli-surface",
+            plan_revision=None,
+            tier="packet",
+            command_name="tests",
+            display="uv run pytest tests -q",
+            argv=["uv", "run", "pytest", "tests", "-q"],
+            cwd=planning_repo,
+            allowed_write_paths=["src/**", "tests/**"],
+            forbidden_write_paths=[".pydex/state/**"],
+            artifact_paths=[],
+        ),
+        returncode=0,
+        stdout="passed",
+        stderr="",
+        duration_seconds=1.0,
+    )
+
+    report = PlanningService(planning_repo).followup_plan(
+        _complete_planning_request(
+            request="Add a second CLI workflow after unrelated work.",
+            desired_final_output="A second packaged Typer CLI workflow.",
+            purpose="Operators need the follow-up workflow.",
+            success_criteria=[
+                "The new CLI workflow works.",
+                "The local harness passes before review.",
+            ],
+        ),
+        accept_assumptions=False,
+        persist=False,
+    )
+
+    assert report.status == "drafted"
+    assert report.setup_required is True
+    assert report.reused_setup_evidence is False
+    assert report.next_ready_work_id == "work-010-initialize-project"
 
 
 def test_local_socratic_review_flags_unsafe_parallel_packets() -> None:
@@ -154,6 +512,12 @@ def test_local_socratic_review_flags_unsafe_parallel_packets() -> None:
         anti_goals=[],
         success_criteria=["The CLI works."],
         quality_bar="High",
+        target_users=["operators"],
+        primary_workflows=["Operator runs the CLI and receives the expected output."],
+        failure_modes=["Invalid input fails with clear recovery guidance."],
+        validation_expectations=["The CLI workflow is covered by tests."],
+        architecture_assumptions=["Use a Python Typer CLI."],
+        autonomy_boundaries=["Ask before adding product surfaces or dependencies."],
         acceptable_tradeoffs=[],
         unacceptable_tradeoffs=[],
         scope_constraints=[],
@@ -161,6 +525,8 @@ def test_local_socratic_review_flags_unsafe_parallel_packets() -> None:
         qa_scope_input="Build a packaged CLI.",
         accepted_defaults=[],
         open_questions=[],
+        material_open_questions=[],
+        readiness_posture="ready",
         assumptions=[],
         confidence=0.9,
     )
@@ -224,9 +590,13 @@ def test_draft_plan_preview_supports_non_cli_profiles(
     """Preview planning should generate profile-specific packets and defaults."""
 
     report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request=f"Build a Python {profile} workflow.",
             profile=profile,  # pyright: ignore[reportArgumentType]
+            desired_final_output=f"A Python {profile} workflow with tests and docs.",
+            primary_workflows=[
+                f"An operator runs the {profile} workflow and receives the expected output."
+            ],
         ),
         accept_assumptions=True,
         persist=False,
@@ -270,6 +640,12 @@ def test_plan_reports_render_text_output() -> None:
         anti_goals=["Do not widen scope."],
         success_criteria=["The CLI works."],
         quality_bar="High",
+        target_users=["operators"],
+        primary_workflows=["Operator runs the CLI and receives the expected output."],
+        failure_modes=["Invalid input fails with clear recovery guidance."],
+        validation_expectations=["The CLI workflow is covered by tests."],
+        architecture_assumptions=["Use a Python Typer CLI."],
+        autonomy_boundaries=["Ask before adding product surfaces or dependencies."],
         acceptable_tradeoffs=["Prefer explicit code."],
         unacceptable_tradeoffs=["Do not sacrifice correctness."],
         scope_constraints=["Keep the repo project-scoped."],
@@ -277,6 +653,8 @@ def test_plan_reports_render_text_output() -> None:
         qa_scope_input="Ship a packaged CLI.",
         accepted_defaults=["Use uv."],
         open_questions=["Should exports support CSV only?"],
+        material_open_questions=[],
+        readiness_posture="ready",
         assumptions=["Use the CLI profile defaults."],
         confidence=0.9,
     )
@@ -352,13 +730,14 @@ def test_review_current_plan_accepts_roadmap_with_update_overlays(
             solution_philosophy=["Optimize for accurate code first."],
             imperatives=["Keep the implementation Python-first."],
             anti_goals=["Do not widen scope."],
-            success_criteria=["The runtime works."],
+            success_criteria=["The runtime works.", "The harness passes."],
             quality_bar="High",
             acceptable_tradeoffs=["Prefer explicit code."],
             unacceptable_tradeoffs=["Do not sacrifice correctness."],
             scope_constraints=["Keep the work project-scoped."],
             explicit_out_of_scope=["Mixed-provider routing."],
             qa_scope_input="Ship the packaged runtime.",
+            **_ready_pydex_intent_fields(),
             accepted_defaults=["Use uv.", "Use pip-audit."],
             open_questions=[],
             assumptions=["Keep the accepted roadmap packet set."],
@@ -454,6 +833,10 @@ def test_review_current_plan_accepts_roadmap_with_update_overlays(
             work_id="work-040-planning-engine",
             status="queued",
             plan_revision="pydex-plan-r2",
+            readiness_contract=ReadinessContract(
+                production_tier="prototype",
+                product_surfaces=["cli"],
+            ),
             validation_commands=[
                 "uv run pytest tests/workflows/plan -q",
                 "uv run pyright src/pydex/workflows/plan src/pydex/review/plan",
@@ -510,6 +893,17 @@ def test_review_current_plan_accepts_roadmap_with_update_overlays(
             plan_revision="pydex-plan-r2",
         ),
     ]
+    progress = [
+        record.model_copy(
+            update={
+                "intent_refs": ["intent-current"],
+                "stop_conditions": ["Stop if the packet leaves the accepted PyDex roadmap."],
+            }
+        )
+        if isinstance(record, WorkPacketRecord)
+        else record
+        for record in progress
+    ]
     sessions = [
         SessionRecord(
             timestamp=timestamp,
@@ -539,6 +933,17 @@ def test_review_current_plan_accepts_roadmap_with_update_overlays(
     assert show_report.accepted_defaults == ["Use uv.", "Use pip-audit."]
     assert show_report.target_outcome == "Ship PyDex."
     assert show_report.assumptions == ["Keep the accepted roadmap packet set."]
+    progress_after_review = read_progress_ledger(runtime.layout.ledger_path("progress-ledger"))
+    snapshot_after_review = runtime.derive_current_views()
+    current_packets = PlanningService(planning_repo)._current_packets(  # pyright: ignore[reportPrivateUsage]
+        progress_after_review,
+        snapshot_after_review,
+    )
+    planning_packet = next(
+        packet for packet in current_packets if packet.work_id == "work-040-planning-engine"
+    )
+    assert planning_packet.readiness_contract is not None
+    assert planning_packet.readiness_contract.production_tier == "prototype"
     packet_statuses = {packet.work_id: packet.status for packet in show_report.packets}
     assert packet_statuses["work-000-foundation-bootstrap"] == "done"
     assert packet_statuses["work-040-planning-engine"] == "queued"
@@ -566,13 +971,14 @@ def test_persisted_replan_preserves_active_roadmap(planning_repo: Path) -> None:
             solution_philosophy=["Optimize for accurate code first."],
             imperatives=["Keep the implementation Python-first."],
             anti_goals=["Do not widen scope."],
-            success_criteria=["The runtime works."],
+            success_criteria=["The runtime works.", "The harness passes."],
             quality_bar="High",
             acceptable_tradeoffs=["Prefer explicit code."],
             unacceptable_tradeoffs=["Do not sacrifice correctness."],
             scope_constraints=["Keep the work project-scoped."],
             explicit_out_of_scope=["Mixed-provider routing."],
             qa_scope_input="Ship the packaged runtime.",
+            **_ready_pydex_intent_fields(),
             accepted_defaults=["Use uv.", "Use pip-audit."],
             open_questions=[],
             confidence=0.9,
@@ -701,6 +1107,17 @@ def test_persisted_replan_preserves_active_roadmap(planning_repo: Path) -> None:
             plan_revision="pydex-plan-r2",
         ),
     ]
+    progress = [
+        record.model_copy(
+            update={
+                "intent_refs": ["intent-current"],
+                "stop_conditions": ["Stop if the packet leaves the accepted PyDex roadmap."],
+            }
+        )
+        if isinstance(record, WorkPacketRecord)
+        else record
+        for record in progress
+    ]
     write_model_ledgers_atomically(
         [
             (runtime.layout.ledger_path("decision-log"), decisions),
@@ -711,13 +1128,26 @@ def test_persisted_replan_preserves_active_roadmap(planning_repo: Path) -> None:
     runtime.write_current_views()
 
     report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Refine the PyDex planning engine for the active roadmap.",
-            profile="cli",
             target_outcome="Ship PyDex.",
             desired_final_output="A packaged PyDex runtime.",
             purpose="Replace the skill-only workflow.",
             success_criteria=["The runtime works.", "The harness passes."],
+            target_users=["PyDex operators"],
+            primary_workflows=[
+                "A PyDex operator plans, develops, and reviews a CLI-first Python project."
+            ],
+            failure_modes=["Ambiguous scope blocks before implementation starts."],
+            validation_expectations=[
+                "The workflow is proven by focused tests and the baseline harness."
+            ],
+            architecture_assumptions=[
+                "Keep the runtime Python-first and state-ledger backed."
+            ],
+            autonomy_boundaries=[
+                "Ask before adding new product surfaces or external dependencies."
+            ],
         ),
         accept_assumptions=False,
         persist=True,
@@ -742,13 +1172,26 @@ def test_persisted_replan_preserves_active_roadmap(planning_repo: Path) -> None:
     ]
 
     preview_report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Refine the PyDex planning engine for the active roadmap.",
-            profile="cli",
             target_outcome="Ship PyDex.",
             desired_final_output="A packaged PyDex runtime.",
             purpose="Replace the skill-only workflow.",
             success_criteria=["The runtime works.", "The harness passes."],
+            target_users=["PyDex operators"],
+            primary_workflows=[
+                "A PyDex operator plans, develops, and reviews a CLI-first Python project."
+            ],
+            failure_modes=["Ambiguous scope blocks before implementation starts."],
+            validation_expectations=[
+                "The workflow is proven by focused tests and the baseline harness."
+            ],
+            architecture_assumptions=[
+                "Keep the runtime Python-first and state-ledger backed."
+            ],
+            autonomy_boundaries=[
+                "Ask before adding new product surfaces or external dependencies."
+            ],
         ),
         accept_assumptions=False,
         persist=False,
@@ -794,6 +1237,7 @@ def test_persisted_replan_blocks_incompatible_active_roadmap(planning_repo: Path
             scope_constraints=["Keep the work project-scoped."],
             explicit_out_of_scope=["Mixed-provider routing."],
             qa_scope_input="Ship the packaged runtime.",
+            **_ready_pydex_intent_fields(),
             accepted_defaults=["Use uv.", "Use pip-audit."],
             open_questions=[],
             confidence=0.9,
@@ -922,6 +1366,17 @@ def test_persisted_replan_blocks_incompatible_active_roadmap(planning_repo: Path
             plan_revision="pydex-plan-r2",
         ),
     ]
+    progress = [
+        record.model_copy(
+            update={
+                "intent_refs": ["intent-current"],
+                "stop_conditions": ["Stop if the packet leaves the accepted PyDex roadmap."],
+            }
+        )
+        if isinstance(record, WorkPacketRecord)
+        else record
+        for record in progress
+    ]
     write_model_ledgers_atomically(
         [
             (runtime.layout.ledger_path("decision-log"), decisions),
@@ -932,7 +1387,7 @@ def test_persisted_replan_blocks_incompatible_active_roadmap(planning_repo: Path
     runtime.write_current_views()
 
     report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Build a FastAPI service for invoice export.",
             profile="api",
             desired_final_output="A FastAPI service for invoice export.",
@@ -954,7 +1409,7 @@ def test_persisted_replan_blocks_incompatible_active_roadmap(planning_repo: Path
     assert snapshot.work.next_ready_work_id == "work-040-planning-engine"
 
     preview_report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Build a FastAPI service for invoice export.",
             profile="api",
             desired_final_output="A FastAPI service for invoice export.",
@@ -1111,9 +1566,8 @@ def test_replan_blocks_when_active_roadmap_has_no_replayable_intent(
     runtime.write_current_views()
 
     persisted_report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Continue building PyDex as the default CLI-first Codex runtime.",
-            profile="cli",
             desired_final_output="A packaged PyDex runtime.",
             purpose="Replace the skill-only workflow.",
             success_criteria=["The runtime works.", "The harness passes."],
@@ -1122,9 +1576,8 @@ def test_replan_blocks_when_active_roadmap_has_no_replayable_intent(
         persist=True,
     )
     preview_report = PlanningService(planning_repo).draft_plan(
-        PlanningRequest(
+        _complete_planning_request(
             request="Continue building PyDex as the default CLI-first Codex runtime.",
-            profile="cli",
             desired_final_output="A packaged PyDex runtime.",
             purpose="Replace the skill-only workflow.",
             success_criteria=["The runtime works.", "The harness passes."],
@@ -1172,6 +1625,7 @@ def test_revisionless_packet_updates_apply_to_current_plan_review(
             scope_constraints=["Keep the work project-scoped."],
             explicit_out_of_scope=["Mixed-provider routing."],
             qa_scope_input="Ship the packaged runtime.",
+            **_ready_pydex_intent_fields(),
             accepted_defaults=["Use uv.", "Use pip-audit."],
             open_questions=[],
             confidence=0.9,
@@ -1278,6 +1732,17 @@ def test_revisionless_packet_updates_apply_to_current_plan_review(
                 "uv run pip-audit .",
             ],
         ),
+    ]
+    progress = [
+        record.model_copy(
+            update={
+                "intent_refs": ["intent-current"],
+                "stop_conditions": ["Stop if the packet leaves the accepted PyDex roadmap."],
+            }
+        )
+        if isinstance(record, WorkPacketRecord)
+        else record
+        for record in progress
     ]
     write_model_ledgers_atomically(
         [

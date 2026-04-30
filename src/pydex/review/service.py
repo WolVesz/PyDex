@@ -9,9 +9,10 @@ import os
 import re
 import shlex
 import subprocess
+import time
 import tokenize
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from io import StringIO
@@ -27,13 +28,28 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
     except ModuleNotFoundError:  # pragma: no cover - optional fallback
         tomllib = None  # type: ignore[assignment]
 
+from pydex.evidence import (
+    EvidencePosture,
+    ReuseDecision,
+    ValidationCommandSpec,
+    ValidationEvidenceService,
+    build_validation_command_spec,
+)
 from pydex.models.state import (
+    AcceptanceEvidenceSpec,
     ProgressRecord,
+    ReadinessContract,
     SessionRecord,
     StateSnapshot,
+    ValidationTier,
     WorkPacketRecord,
     WorkPacketUpdateRecord,
     WorkStatusRecord,
+)
+from pydex.readiness import (
+    command_matches_requirement,
+    intent_ambiguity_blockers,
+    readiness_claimed,
 )
 from pydex.review.models import (
     ReviewCommandReport,
@@ -64,6 +80,10 @@ _ACTIVE_STATUSES = {"active", "in_progress"}
 _BASE_MANDATORY_VALIDATION_MARKERS = ("pytest", "pyright", "ruff", "pip-audit")
 _VALIDATION_COMMAND_TIMEOUT_SECONDS = 30 * 60
 _VALIDATION_OUTPUT_LIMIT = 4000
+_GIT_STATUS_UNAVAILABLE_NOTE = (
+    "Git status was unavailable; artifact-only readiness evidence cannot be treated as "
+    "fresh unless a validation command produced it."
+)
 _REVIEWER_ROLES = (
     "Plan Scope Guard",
     "Solution Architect",
@@ -128,6 +148,9 @@ class ReviewValidationExecution:
     returncode: int
     stdout: str
     stderr: str
+    evidence_id: str | None = None
+    reused_from_evidence_id: str | None = None
+    evidence_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,13 +171,17 @@ class ReviewWorkflowService:
 
     def __init__(self, start: Path | None = None):
         self.runtime = RuntimeStateService(start)
+        self.validation_reuse_enabled = True
+        self.explain_reuse = False
+        self.reuse_explanations: list[str] = []
 
     def inspect_current_review(self, work_id: str | None = None) -> ReviewInspectReport:
         """Inspect the active or next-ready review packet and its derived scope."""
 
-        context = self._resolve_context(work_id)
+        context = self._resolve_context(work_id, read_only=True)
         packet = context.packet
         status = "blocked" if context.blocked_reasons or packet is None else "ready"
+        posture = _evidence_posture(self.runtime.layout.project_root, context.scope_packets)
         return ReviewInspectReport(
             status=status,
             project_root=str(self.runtime.layout.project_root),
@@ -174,11 +201,23 @@ class ReviewWorkflowService:
                 *context.notes,
                 *[f"scope_packet={entry.work_id}" for entry in context.scope_packets],
             ],
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
-    def prepare_current_review(self, work_id: str | None = None) -> ReviewPrepareReport:
+    def prepare_current_review(
+        self,
+        work_id: str | None = None,
+        *,
+        reuse: bool = True,
+        explain_reuse: bool = False,
+    ) -> ReviewPrepareReport:
         """Run the harness gate and persist the current review bundle."""
 
+        self.validation_reuse_enabled = reuse
+        self.explain_reuse = explain_reuse
         context = self._resolve_context(work_id)
         return self._prepare_from_context(context)
 
@@ -194,7 +233,12 @@ class ReviewWorkflowService:
             self._target_artifact_patterns(context),
             forbidden_patterns=self._target_forbidden_patterns(context),
         )
-        results, blocked_reasons = self._run_validation_commands(packet)
+        changed_artifact_paths, changed_path_notes = self._collect_changed_paths()
+        results, blocked_reasons = self._run_validation_commands(
+            packet,
+            scope_packets=context.scope_packets,
+        )
+        posture = _evidence_posture(self.runtime.layout.project_root, context.scope_packets)
         if blocked_reasons:
             return self._persist_prepare(
                 ReviewPrepareReport(
@@ -217,10 +261,25 @@ class ReviewWorkflowService:
                         forbidden_patterns=forbidden_patterns,
                     ),
                     target_artifact_paths=target_artifact_paths,
+                    changed_artifact_paths=changed_artifact_paths,
+                    readiness_contract=packet.readiness_contract,
+                    scope_readiness_contracts=_scope_readiness_contracts(
+                        context.scope_packets
+                    ),
                     pass_number=self._next_pass_number(packet.work_id),
                     blocked_reasons=blocked_reasons,
-                    notes=[*context.notes, *_quality_gate_notes(results)],
+                    notes=[
+                        *context.notes,
+                        *changed_path_notes,
+                        *_quality_gate_notes(results),
+                        *_reuse_notes(results),
+                        *self.reuse_explanations,
+                    ],
                     validation_results=[_command_report(entry) for entry in results],
+                    evidence_ready=posture.evidence_ready,
+                    missing_evidence=posture.missing_evidence,
+                    stale_evidence=posture.stale_evidence,
+                    reusable_evidence=posture.reusable_evidence,
                 )
             )
 
@@ -244,20 +303,38 @@ class ReviewWorkflowService:
                 forbidden_patterns=forbidden_patterns,
             ),
             target_artifact_paths=target_artifact_paths,
+            changed_artifact_paths=changed_artifact_paths,
+            readiness_contract=packet.readiness_contract,
+            scope_readiness_contracts=_scope_readiness_contracts(context.scope_packets),
             pass_number=self._next_pass_number(packet.work_id),
             blocked_reasons=[],
             notes=[
                 *context.notes,
+                *changed_path_notes,
                 *_quality_gate_notes(results),
+                *_reuse_notes(results),
+                *self.reuse_explanations,
                 *[f"scope_packet={entry.work_id}" for entry in context.scope_packets],
             ],
             validation_results=[_command_report(entry) for entry in results],
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
         return self._persist_prepare(report)
 
-    def run_current_review(self, work_id: str | None = None) -> ReviewRunReport:
+    def run_current_review(
+        self,
+        work_id: str | None = None,
+        *,
+        reuse: bool = True,
+        explain_reuse: bool = False,
+    ) -> ReviewRunReport:
         """Run one deterministic review pass and persist pass history."""
 
+        self.validation_reuse_enabled = reuse
+        self.explain_reuse = explain_reuse
         context = self._resolve_context(work_id)
         prepared = self._prepare_from_context(context)
         if prepared.status == "blocked":
@@ -273,6 +350,10 @@ class ReviewWorkflowService:
                 notes=list(prepared.notes),
                 validation_results=list(prepared.validation_results),
                 latest_pass_path=self._latest_pass_path().as_posix(),
+                evidence_ready=prepared.evidence_ready,
+                missing_evidence=prepared.missing_evidence,
+                stale_evidence=prepared.stale_evidence,
+                reusable_evidence=prepared.reusable_evidence,
             )
             self._persist_run(report)
             return report
@@ -310,6 +391,10 @@ class ReviewWorkflowService:
             notes=list(prepared.notes),
             validation_results=list(prepared.validation_results),
             latest_pass_path=self._latest_pass_path().as_posix(),
+            evidence_ready=prepared.evidence_ready,
+            missing_evidence=prepared.missing_evidence,
+            stale_evidence=prepared.stale_evidence,
+            reusable_evidence=prepared.reusable_evidence,
         )
         persist_release_signoff = False
         if status == "clean" and context.packet is not None:
@@ -334,9 +419,18 @@ class ReviewWorkflowService:
             entries=sliced_entries,
         )
 
-    def _resolve_context(self, work_id: str | None) -> ReviewExecutionContext:
+    def _resolve_context(
+        self,
+        work_id: str | None,
+        *,
+        read_only: bool = False,
+    ) -> ReviewExecutionContext:
         explicit_selection = work_id is not None
-        snapshot = self.runtime.derive_current_views()
+        snapshot = (
+            self.runtime.derive_current_views_read_only()
+            if read_only
+            else self.runtime.derive_current_views()
+        )
         progress = read_progress_ledger(self.runtime.layout.ledger_path("progress-ledger"))
         packets = self._current_packets(snapshot, progress)
         blocked_reasons: list[str] = []
@@ -381,6 +475,7 @@ class ReviewWorkflowService:
             )
         if packet.status in _DONE_STATUSES and not explicit_selection:
             blocked_reasons.append(f"{packet.work_id} is already complete.")
+        blocked_reasons.extend(intent_ambiguity_blockers(snapshot.intent))
         if not self._dependencies_satisfied(packet, snapshot):
             blocked_reasons.append(
                 f"{packet.work_id} has unresolved dependencies and cannot enter review yet."
@@ -773,6 +868,7 @@ class ReviewWorkflowService:
                 [path for path in scope_artifact_paths if _is_source_artifact(path)],
             )
         )
+        findings.extend(_readiness_review_findings(prepared))
         findings.extend(_plan_scope_guard_findings(prepared))
         excluded_scopes = [
             entry.removeprefix("Do not widen scope into ")
@@ -990,6 +1086,7 @@ class ReviewWorkflowService:
 
     def _blocked_prepare(self, context: ReviewExecutionContext) -> ReviewPrepareReport:
         forbidden_patterns = self._review_forbidden_patterns(context)
+        posture = _evidence_posture(self.runtime.layout.project_root, context.scope_packets)
         return ReviewPrepareReport(
             status="blocked",
             project_root=str(self.runtime.layout.project_root),
@@ -1021,11 +1118,19 @@ class ReviewWorkflowService:
                 if context.packet is not None
                 else []
             ),
+            readiness_contract=(
+                context.packet.readiness_contract if context.packet is not None else None
+            ),
+            scope_readiness_contracts=_scope_readiness_contracts(context.scope_packets),
             pass_number=(
                 self._next_pass_number(context.packet.work_id) if context.packet is not None else 1
             ),
             blocked_reasons=list(context.blocked_reasons),
             notes=list(context.notes),
+            evidence_ready=posture.evidence_ready,
+            missing_evidence=posture.missing_evidence,
+            stale_evidence=posture.stale_evidence,
+            reusable_evidence=posture.reusable_evidence,
         )
 
     def _persist_prepare(self, report: ReviewPrepareReport) -> ReviewPrepareReport:
@@ -1145,13 +1250,20 @@ class ReviewWorkflowService:
     def _run_validation_commands(
         self,
         packet: WorkPacketRecord,
+        *,
+        scope_packets: Sequence[WorkPacketRecord] | None = None,
     ) -> tuple[list[ReviewValidationExecution], list[str]]:
+        self.reuse_explanations = []
         if not packet.validation_commands:
             return [], [f"{packet.work_id} has no validation commands to run before review."]
 
         results: list[ReviewValidationExecution] = []
         blocked_reasons: list[str] = []
         uv_command_prefix = _resolve_uv_command_prefix(self.runtime.layout.project_root)
+        evidence_service = ValidationEvidenceService(self.runtime.layout.project_root)
+        allowed_write_paths, forbidden_write_paths = _validation_scope_paths(
+            scope_packets or [packet]
+        )
         for index, display in enumerate(packet.validation_commands, start=1):
             argv = _materialize_validation_command(
                 _split_command(display),
@@ -1159,6 +1271,42 @@ class ReviewWorkflowService:
             )
             if argv is None:
                 return results, ["uv is not installed locally. Install it before review."]
+            command_name = _validation_name(argv, index)
+            spec = build_validation_command_spec(
+                work_id=packet.work_id,
+                plan_revision=packet.plan_revision,
+                tier=_review_validation_tier(packet),
+                command_name=command_name,
+                display=display,
+                argv=argv,
+                cwd=self.runtime.layout.project_root,
+                allowed_write_paths=allowed_write_paths,
+                forbidden_write_paths=forbidden_write_paths,
+                artifact_paths=_artifact_paths_for_command(command_name),
+            )
+            if self.validation_reuse_enabled:
+                decision = evidence_service.find_reusable(spec)
+                if self.explain_reuse:
+                    self.reuse_explanations.append(
+                        _reuse_decision_note(display=display, decision=decision)
+                    )
+                if decision.reusable:
+                    record = evidence_service.record_reuse(spec, decision)
+                    results.append(
+                        ReviewValidationExecution(
+                            name=command_name,
+                            display=display,
+                            argv=argv,
+                            returncode=0,
+                            stdout="",
+                            stderr="",
+                            evidence_id=record.evidence_id,
+                            reused_from_evidence_id=record.reused_from_evidence_id,
+                            evidence_status=record.status,
+                        )
+                    )
+                    continue
+            started_at = time.monotonic()
             try:
                 completed = subprocess.run(
                     argv,
@@ -1171,34 +1319,112 @@ class ReviewWorkflowService:
                 )
             except subprocess.TimeoutExpired as exc:
                 result = ReviewValidationExecution(
-                    name=_validation_name(argv, index),
+                    name=command_name,
                     display=display,
                     argv=argv,
                     returncode=-9,
                     stdout=_command_output_text(exc.stdout),
                     stderr=f"Timed out after {_VALIDATION_COMMAND_TIMEOUT_SECONDS} seconds.",
                 )
+                record = evidence_service.record_execution(
+                    spec,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    duration_seconds=time.monotonic() - started_at,
+                    status="blocked",
+                )
+                result = replace(
+                    result,
+                    evidence_id=record.evidence_id,
+                    evidence_status=record.status,
+                )
                 results.append(result)
                 blocked_reasons.append(_validation_failure_reason(result, display))
                 break
             except OSError as exc:
-                blocked_reasons.append(
-                    f"Could not start review validation command `{display}`: {exc}"
+                result = ReviewValidationExecution(
+                    name=command_name,
+                    display=display,
+                    argv=argv,
+                    returncode=-127,
+                    stdout="",
+                    stderr=f"Could not start review validation command `{display}`: {exc}",
                 )
+                record = evidence_service.record_execution(
+                    spec,
+                    returncode=result.returncode,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    duration_seconds=time.monotonic() - started_at,
+                    status="blocked",
+                )
+                result = replace(
+                    result,
+                    evidence_id=record.evidence_id,
+                    evidence_status=record.status,
+                )
+                results.append(result)
+                blocked_reasons.append(result.stderr)
                 break
             result = ReviewValidationExecution(
-                name=_validation_name(argv, index),
+                name=command_name,
                 display=display,
                 argv=argv,
                 returncode=completed.returncode,
                 stdout=completed.stdout[-_VALIDATION_OUTPUT_LIMIT:],
                 stderr=completed.stderr[-_VALIDATION_OUTPUT_LIMIT:],
             )
+            record = evidence_service.record_execution(
+                spec,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+                duration_seconds=time.monotonic() - started_at,
+            )
+            result = replace(
+                result,
+                evidence_id=record.evidence_id,
+                evidence_status=record.status,
+            )
             results.append(result)
+            if record.status == "blocked":
+                blocked_reasons.append(_validation_evidence_blocked_reason(display))
+                break
             if completed.returncode != 0:
                 blocked_reasons.append(_validation_failure_reason(result, display))
                 break
         return results, blocked_reasons
+
+    def _collect_changed_paths(self) -> tuple[list[str], list[str]]:
+        git_command = [
+            "git",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--no-renames",
+            "-z",
+        ]
+        try:
+            completed = subprocess.run(
+                git_command,
+                cwd=self.runtime.layout.project_root,
+                capture_output=True,
+                text=False,
+                check=False,
+                shell=False,
+            )
+        except OSError:
+            return [], [_GIT_STATUS_UNAVAILABLE_NOTE]
+        if completed.returncode != 0 or completed.stderr:
+            return [], [_GIT_STATUS_UNAVAILABLE_NOTE]
+        raw_entries = completed.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+        changed_paths = [
+            _normalize_relative_path(entry[3:])
+            for entry in raw_entries
+            if entry and len(entry) >= 4
+        ]
+        return changed_paths, []
 
 
 def _command_report(result: ReviewValidationExecution) -> ReviewCommandReport:
@@ -1211,6 +1437,9 @@ def _command_report(result: ReviewValidationExecution) -> ReviewCommandReport:
         returncode=result.returncode,
         stdout=result.stdout,
         stderr=result.stderr,
+        evidence_id=result.evidence_id,
+        reused_from_evidence_id=result.reused_from_evidence_id,
+        evidence_status=result.evidence_status,
     )
 
 
@@ -1220,6 +1449,107 @@ def _quality_gate_notes(results: Sequence[ReviewValidationExecution]) -> list[st
     if any(result.name == "quality_gate" for result in results):
         return ["PyPlexity JSON artifact: .pydex/artifacts/pyplexity.json"]
     return []
+
+
+def _reuse_notes(results: Sequence[ReviewValidationExecution]) -> list[str]:
+    """Return evidence reuse notes for review reports."""
+
+    return [
+        f"Reused validation evidence {result.reused_from_evidence_id} for {result.display}."
+        for result in results
+        if result.reused_from_evidence_id is not None
+    ]
+
+
+def _reuse_decision_note(*, display: str, decision: ReuseDecision) -> str:
+    """Return one public explanation for a review validation reuse decision."""
+
+    reason = "; ".join(decision.reasons) if decision.reasons else "No reason recorded."
+    prefix = "Reuse available" if decision.reusable else "Reuse unavailable"
+    return f"{prefix} for {display}: {reason}"
+
+
+def _evidence_posture(
+    project_root: Path,
+    packets: Sequence[WorkPacketRecord],
+) -> EvidencePosture:
+    """Return compact validation evidence posture for a review scope."""
+
+    service = ValidationEvidenceService(project_root)
+    if not packets:
+        return service.posture_for_packets([])
+    allowed_write_paths, forbidden_write_paths = _validation_scope_paths(packets)
+    uv_command_prefix = _resolve_uv_command_prefix(project_root)
+    specs: list[ValidationCommandSpec] = []
+    for packet in packets:
+        if packet.handoff_target not in _REVIEW_HANDOFFS:
+            continue
+        for index, display in enumerate(packet.validation_commands, start=1):
+            parsed_argv = _split_command(display)
+            argv = _materialize_validation_command(
+                parsed_argv,
+                uv_command_prefix=uv_command_prefix,
+            )
+            if argv is None:
+                argv = parsed_argv
+            command_name = _validation_name(argv, index)
+            specs.append(
+                build_validation_command_spec(
+                    work_id=packet.work_id,
+                    plan_revision=packet.plan_revision,
+                    tier=_review_validation_tier(packet),
+                    command_name=command_name,
+                    display=display,
+                    argv=argv,
+                    cwd=project_root,
+                    allowed_write_paths=allowed_write_paths,
+                    forbidden_write_paths=forbidden_write_paths,
+                    artifact_paths=_artifact_paths_for_command(command_name),
+                )
+            )
+    return service.posture_for_specs(specs)
+
+
+def _validation_scope_paths(
+    packets: Sequence[WorkPacketRecord],
+) -> tuple[list[str], list[str]]:
+    """Return validation fingerprint paths for the full reviewed packet scope."""
+
+    allowed: list[str] = []
+    forbidden: list[str] = []
+    for packet in packets:
+        allowed.extend(packet.allowed_write_paths)
+        forbidden.extend(packet.forbidden_write_paths)
+    return list(dict.fromkeys(allowed)), list(dict.fromkeys(forbidden))
+
+
+def _scope_readiness_contracts(
+    packets: Sequence[WorkPacketRecord],
+) -> dict[str, ReadinessContract]:
+    """Return readiness contracts keyed by every packet in the reviewed scope."""
+
+    return {
+        packet.work_id: packet.readiness_contract
+        for packet in packets
+        if packet.readiness_contract is not None
+    }
+
+
+def _artifact_paths_for_command(command_name: str) -> list[str]:
+    """Return known artifact paths for validation commands that produce files."""
+
+    if command_name == "quality_gate":
+        return [".pydex/artifacts/pyplexity.json"]
+    return []
+
+
+def _review_validation_tier(packet: WorkPacketRecord) -> ValidationTier:
+    """Return the evidence tier for one review packet."""
+
+    text = " ".join([packet.work_id, packet.title, packet.objective]).casefold()
+    if "release" in text or "signoff" in text or "sign-off" in text:
+        return "release"
+    return "full"
 
 
 def _revision_priority(record_revision: str | None, selected_revision: str | None) -> int:
@@ -1284,6 +1614,15 @@ def _validation_failure_reason(result: ReviewValidationExecution, display: str) 
         if result.returncode == 2:
             return f"quality_gate config/runtime error with exit code 2: {display}"
     return f"{result.name} failed with exit code {result.returncode}: {display}"
+
+
+def _validation_evidence_blocked_reason(display: str) -> str:
+    """Return a fail-closed message for incomplete validation evidence."""
+
+    return (
+        f"Validation evidence for `{display}` could not be fingerprinted completely; "
+        "rerun after all required inputs and artifacts are available."
+    )
 
 
 def _mandatory_validation_markers(project_root: Path) -> tuple[str, ...]:
@@ -1380,6 +1719,12 @@ def _is_ignored_scope_path(relative_path: str) -> bool:
     return any(fnmatchcase(relative_path, pattern) for pattern in _SYSTEM_SCOPE_IGNORES)
 
 
+def _normalize_relative_path(path: str) -> str:
+    """Normalize a git-reported relative path for scope matching."""
+
+    return path.replace("\\", "/").lstrip("./")
+
+
 def _is_source_artifact(relative_path: str) -> bool:
     """Return whether a resolved artifact should count as source-bearing code."""
 
@@ -1415,9 +1760,7 @@ def _plan_scope_guard_findings(prepared: ReviewPrepareReport) -> list[ReviewFind
                     "QA cannot prove the target source changes are inside scope because "
                     "the accepted packet does not provide concrete intent tokens."
                 ),
-                recommendation=(
-                    "Clarify the accepted plan before accepting these source changes."
-                ),
+                recommendation="Clarify the accepted plan before accepting these source changes.",
                 source_roles=["Plan Scope Guard", "Solution Architect"],
                 artifact_paths=sorted(set(source_paths)),
             )
@@ -1448,6 +1791,407 @@ def _plan_scope_guard_findings(prepared: ReviewPrepareReport) -> list[ReviewFind
             artifact_paths=sorted(set(suspicious_paths)),
         )
     ]
+
+
+def _readiness_review_findings(prepared: ReviewPrepareReport) -> list[ReviewFinding]:
+    """Return readiness-specific findings for QA and production claims."""
+
+    findings: list[ReviewFinding] = []
+    readiness_text = " ".join([prepared.title or "", *prepared.goals])
+    has_readiness_claim = readiness_claimed(readiness_text)
+    contracts = dict(prepared.scope_readiness_contracts)
+    if not contracts and prepared.readiness_contract is not None and prepared.work_id is not None:
+        contracts[prepared.work_id] = prepared.readiness_contract
+    if not contracts:
+        if has_readiness_claim:
+            findings.append(
+                ReviewFinding(
+                    finding_id="REVIEW-READINESS-001",
+                    severity="high",
+                    classification="in_scope",
+                    title="Readiness claim lacks a readiness contract",
+                    rationale=(
+                        "Review cannot accept QA-ready, production-ready, business-ready, "
+                        "or guided UX claims from generic validation alone."
+                    ),
+                    recommendation=(
+                        "Add a readiness contract with journeys and mapped evidence, or "
+                        "relabel the packet as prototype."
+                    ),
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(prepared.target_artifact_paths),
+                )
+            )
+        return findings
+    if has_readiness_claim and prepared.work_id is not None and prepared.work_id not in contracts:
+        findings.append(
+            ReviewFinding(
+                finding_id="REVIEW-READINESS-001",
+                severity="high",
+                classification="in_scope",
+                title="Readiness claim lacks a readiness contract",
+                rationale=(
+                    "Review cannot accept QA-ready, production-ready, business-ready, "
+                    "or guided UX claims from generic validation alone."
+                ),
+                recommendation=(
+                    "Add a readiness contract with journeys and mapped evidence, or "
+                    "relabel the packet as prototype."
+                ),
+                source_roles=["Plan Scope Guard", "Testing Expert"],
+                artifact_paths=list(prepared.target_artifact_paths),
+            )
+        )
+    if has_readiness_claim:
+        for work_id, contract in contracts.items():
+            if contract.production_tier != "prototype":
+                continue
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        "REVIEW-READINESS-PROTOTYPE-001",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="Prototype packet claims readiness status",
+                    rationale=(
+                        "Prototype packets must not be accepted with QA-ready, product-ready, "
+                        "business-ready, guided UX, or production-ready labels."
+                    ),
+                    recommendation=(
+                        "Remove the readiness claim or revise the packet readiness contract "
+                        "to qa_ready with mapped evidence and journeys."
+                    ),
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(prepared.target_artifact_paths),
+                )
+            )
+
+    for work_id, contract in contracts.items():
+        findings.extend(
+            _readiness_contract_findings(
+                prepared,
+                work_id=work_id,
+                contract=contract,
+            )
+        )
+    return findings
+
+
+def _readiness_contract_findings(
+    prepared: ReviewPrepareReport,
+    *,
+    work_id: str,
+    contract: ReadinessContract,
+) -> list[ReviewFinding]:
+    """Return findings for one readiness contract in the reviewed scope."""
+
+    findings: list[ReviewFinding] = []
+    if contract.production_tier == "prototype":
+        return findings
+
+    evidence_ids = {requirement.evidence_id for requirement in contract.evidence_requirements}
+    satisfied_evidence_ids: set[str] = set()
+    if not contract.evidence_requirements:
+        findings.append(
+            ReviewFinding(
+                finding_id=_scoped_readiness_id("REVIEW-READINESS-002", prepared, work_id),
+                severity="high",
+                classification="in_scope",
+                title="QA-ready packet has no mapped evidence requirements",
+                rationale=(
+                    "QA-ready and production-ready packets must point at concrete commands "
+                    "or artifacts that prove user-facing acceptance."
+                ),
+                recommendation="Map each readiness requirement to validation or artifacts.",
+                source_roles=["Plan Scope Guard", "Testing Expert"],
+                artifact_paths=list(prepared.target_artifact_paths),
+            )
+        )
+    if not contract.journeys:
+        findings.append(
+            ReviewFinding(
+                finding_id=_scoped_readiness_id(
+                    "REVIEW-READINESS-JOURNEY-001",
+                    prepared,
+                    work_id,
+                ),
+                severity="high",
+                classification="in_scope",
+                title="Readiness contract has no user journeys",
+                rationale=(
+                    "QA-ready and production-ready packets need observable user journeys; "
+                    "generic command success is not enough to prove user readiness."
+                ),
+                recommendation="Add user journeys mapped to concrete readiness evidence.",
+                source_roles=["Plan Scope Guard", "Testing Expert"],
+                artifact_paths=list(prepared.target_artifact_paths),
+            )
+        )
+    if "ui" in contract.product_surfaces and not contract.journeys:
+        findings.append(
+            ReviewFinding(
+                finding_id=_scoped_readiness_id(
+                    "REVIEW-READINESS-UI-001",
+                    prepared,
+                    work_id,
+                ),
+                severity="high",
+                classification="in_scope",
+                title="UI readiness is unproven by user journeys",
+                rationale=(
+                    "UI readiness needs project-provided journey proof so decorative or "
+                    "nonfunctional interactions do not pass review."
+                ),
+                recommendation="Add journey evidence for the UI flows claimed ready.",
+                source_roles=["Plan Scope Guard", "Testing Expert"],
+                artifact_paths=list(prepared.target_artifact_paths),
+            )
+        )
+    for requirement in contract.evidence_requirements:
+        command_ok, artifact_ok = _readiness_requirement_satisfied(requirement, prepared)
+        if not command_ok and not artifact_ok:
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        f"REVIEW-READINESS-MISSING-{requirement.evidence_id}",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="Mapped readiness evidence is missing or stale",
+                    rationale=(
+                        "Passing unrelated validation does not satisfy readiness; the mapped "
+                        "command or artifact must be present and current."
+                    ),
+                    recommendation=(
+                        "Run or add the mapped proof before accepting the readiness claim."
+                    ),
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(requirement.artifact_paths),
+                )
+            )
+        else:
+            satisfied_evidence_ids.add(requirement.evidence_id)
+        if "visual" in requirement.requirement.casefold() and not artifact_ok:
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        f"REVIEW-READINESS-VISUAL-{requirement.evidence_id}",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="Visual evidence required by readiness contract is missing",
+                    rationale=(
+                        "A visual readiness requirement cannot be satisfied by nonvisual "
+                        "validation output alone."
+                    ),
+                    recommendation="Attach or generate the required visual artifact.",
+                    source_roles=["Testing Expert"],
+                    artifact_paths=list(requirement.artifact_paths),
+                )
+            )
+    for journey in contract.journeys:
+        if not journey.evidence_refs:
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        f"REVIEW-READINESS-JOURNEY-{journey.journey_id}",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="User journey has no mapped evidence",
+                    rationale=(
+                        "A named user journey does not prove readiness unless it references "
+                        "specific evidence requirements."
+                    ),
+                    recommendation="Map the journey to concrete satisfied evidence refs.",
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(prepared.target_artifact_paths),
+                )
+            )
+            continue
+        unknown_refs = [ref for ref in journey.evidence_refs if ref not in evidence_ids]
+        stale_refs = [ref for ref in journey.evidence_refs if ref not in satisfied_evidence_ids]
+        if unknown_refs:
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        f"REVIEW-READINESS-JOURNEY-UNKNOWN-{journey.journey_id}",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="User journey references unknown evidence",
+                    rationale=(
+                        "Journey evidence refs must point to evidence requirements in the "
+                        "same readiness contract."
+                    ),
+                    recommendation="Correct the journey evidence refs before accepting QA.",
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(prepared.target_artifact_paths),
+                )
+            )
+        elif stale_refs:
+            findings.append(
+                ReviewFinding(
+                    finding_id=_scoped_readiness_id(
+                        f"REVIEW-READINESS-JOURNEY-STALE-{journey.journey_id}",
+                        prepared,
+                        work_id,
+                    ),
+                    severity="high",
+                    classification="in_scope",
+                    title="User journey evidence is missing or stale",
+                    rationale=(
+                        "The journey references mapped evidence, but that evidence is not "
+                        "satisfied by current validation results or artifacts."
+                    ),
+                    recommendation="Run or provide the mapped journey proof before accepting QA.",
+                    source_roles=["Plan Scope Guard", "Testing Expert"],
+                    artifact_paths=list(prepared.target_artifact_paths),
+                )
+            )
+    if _requires_recovery_proof(contract) and not _has_recovery_proof(contract, prepared):
+        findings.append(
+            ReviewFinding(
+                finding_id=_scoped_readiness_id(
+                    "REVIEW-READINESS-RECOVERY-001",
+                    prepared,
+                    work_id,
+                ),
+                severity="high",
+                classification="in_scope",
+                title="Error recovery path is unproven",
+                rationale=(
+                    "QA-ready work must prove recovery behavior for claimed user-facing "
+                    "failure modes instead of exposing raw errors."
+                ),
+                recommendation="Add mapped validation or artifacts for the recovery path.",
+                source_roles=["Testing Expert", "Software Engineer"],
+                artifact_paths=list(prepared.target_artifact_paths),
+            )
+        )
+    return findings
+
+
+def _readiness_requirement_satisfied(
+    requirement: AcceptanceEvidenceSpec,
+    prepared: ReviewPrepareReport,
+) -> tuple[bool, bool]:
+    """Return whether a readiness requirement has command or artifact proof."""
+
+    validation_commands = requirement.validation_commands
+    artifact_paths = requirement.artifact_paths
+    command_ok = (
+        bool(validation_commands)
+        and any(
+            result.returncode == 0
+            and result.evidence_status in {"passed", "reused"}
+            and any(
+                command_matches_requirement(command, result.display)
+                for command in validation_commands
+            )
+            for result in prepared.validation_results
+        )
+    )
+    artifact_ok = bool(artifact_paths) and any(
+        _artifact_requirement_satisfied(path, prepared) for path in artifact_paths
+    )
+    return command_ok, artifact_ok
+
+
+def _scoped_readiness_id(base: str, prepared: ReviewPrepareReport, work_id: str) -> str:
+    """Keep historical target finding ids while making scope findings unique."""
+
+    if prepared.work_id == work_id:
+        return base
+    safe_work_id = "".join(
+        character.upper() if character.isalnum() else "-"
+        for character in work_id
+    ).strip("-")
+    return f"{base}-{safe_work_id}"
+
+
+def _artifact_requirement_satisfied(path: str, prepared: ReviewPrepareReport) -> bool:
+    """Return whether a readiness artifact path is fresh enough for QA proof."""
+
+    normalized = path.replace("\\", "/")
+    requirement_path = Path(normalized)
+    if requirement_path.is_absolute() or ".." in requirement_path.parts:
+        return False
+    if _artifact_requirement_satisfied_by_validation(normalized, prepared):
+        return True
+    scoped_paths = set(prepared.artifact_paths) | set(prepared.target_artifact_paths)
+    changed_paths = set(prepared.changed_artifact_paths)
+    if any(marker in normalized for marker in ("*", "?", "[")):
+        return any(
+            fnmatchcase(candidate, normalized)
+            for candidate in scoped_paths & changed_paths
+        )
+    return normalized in scoped_paths and normalized in changed_paths
+
+
+def _artifact_requirement_satisfied_by_validation(
+    normalized_path: str,
+    prepared: ReviewPrepareReport,
+) -> bool:
+    """Return whether a successful current validation command produced the artifact."""
+
+    for result in prepared.validation_results:
+        if result.returncode != 0 or result.evidence_status not in {"passed", "reused"}:
+            continue
+        for artifact_path in _artifact_paths_for_command(result.name):
+            normalized_artifact = artifact_path.replace("\\", "/")
+            if any(marker in normalized_path for marker in ("*", "?", "[")):
+                if fnmatchcase(normalized_artifact, normalized_path):
+                    return True
+            elif normalized_artifact == normalized_path:
+                return True
+    return False
+
+
+def _requires_recovery_proof(contract: ReadinessContract) -> bool:
+    """Return whether a readiness contract names error or recovery failure modes."""
+
+    text = " ".join(contract.failure_modes).casefold()
+    return "error" in text or "recover" in text or "recovery" in text
+
+
+def _has_recovery_proof(
+    contract: ReadinessContract,
+    prepared: ReviewPrepareReport,
+) -> bool:
+    """Return whether mapped evidence appears to prove recovery behavior."""
+
+    for requirement in contract.evidence_requirements:
+        lowered = requirement.requirement.casefold()
+        if "error" not in lowered and "recover" not in lowered and "recovery" not in lowered:
+            continue
+        command_ok = any(
+            result.returncode == 0
+            and result.evidence_status in {"passed", "reused"}
+            and any(
+                command_matches_requirement(command, result.display)
+                for command in requirement.validation_commands
+            )
+            for result in prepared.validation_results
+        )
+        artifact_ok = any(
+            _artifact_requirement_satisfied(path, prepared)
+            for path in requirement.artifact_paths
+        )
+        if command_ok or artifact_ok:
+            return True
+    return False
 
 
 def _is_release_signoff_scope(scope_statement: str | None) -> bool:

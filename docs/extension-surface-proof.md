@@ -43,11 +43,11 @@ That means the ML proof validates:
 It does not claim that heavyweight ML runtime execution is required for release-1 replacement
 readiness.
 
-## Public Evidence Bundle
+## Local Evidence Bundle
 
 The extension proof bundle must produce:
 
-- sanitized public summaries under `docs/proofs/*.json`
+- sanitized local summaries under `.pydex/proofs/summaries/*.json`
 - packaged-operator command names and return codes for each profile
 - setup/toolchain status for each fixture repo
 - workflow status and validation command results across every scenario
@@ -55,5 +55,4 @@ The extension proof bundle must produce:
 - current-state replay facts from the seeded temporary external fixture repos
 - profile-specific proof notes that explain exactly what was proven
 
-Raw proof transcripts are local-only evidence and belong under `.pydex/proofs/raw/`, not
-`docs/proofs/`.
+Raw proof transcripts are local-only evidence and belong under `.pydex/proofs/raw/`.

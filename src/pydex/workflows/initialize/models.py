@@ -34,6 +34,9 @@ class InitializeCommandReport(BaseModel):
     returncode: int | None = None
     stdout: str | None = None
     stderr: str | None = None
+    evidence_id: str | None = None
+    reused_from_evidence_id: str | None = None
+    evidence_status: str | None = None
 
 
 class InitializeInspectReport(BaseModel):
@@ -57,6 +60,10 @@ class InitializeInspectReport(BaseModel):
     blocked_reasons: list[str] = Field(default_factory=_empty_list)
     notes: list[str] = Field(default_factory=_empty_list)
     validation_commands: list[InitializeCommandReport] = Field(default_factory=_empty_command_list)
+    evidence_ready: bool = False
+    missing_evidence: int = 0
+    stale_evidence: int = 0
+    reusable_evidence: int = 0
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-compatible view of the report."""
@@ -83,6 +90,10 @@ class InitializeInspectReport(BaseModel):
             f"validation={command.name}: {command.display}"
             for command in self.validation_commands
         )
+        lines.append(f"evidence_ready={self.evidence_ready}")
+        lines.append(f"missing_evidence={self.missing_evidence}")
+        lines.append(f"stale_evidence={self.stale_evidence}")
+        lines.append(f"reusable_evidence={self.reusable_evidence}")
         return lines
 
 
@@ -102,6 +113,10 @@ class InitializeRunReport(BaseModel):
     notes: list[str] = Field(default_factory=_empty_list)
     toolchain_results: list[InitializeCommandReport] = Field(default_factory=_empty_command_list)
     validation_results: list[InitializeCommandReport] = Field(default_factory=_empty_command_list)
+    evidence_ready: bool = False
+    missing_evidence: int = 0
+    stale_evidence: int = 0
+    reusable_evidence: int = 0
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-compatible view of the report."""
@@ -130,4 +145,8 @@ class InitializeRunReport(BaseModel):
             f"validation={result.name}:{result.returncode}:{result.display}"
             for result in self.validation_results
         )
+        lines.append(f"evidence_ready={self.evidence_ready}")
+        lines.append(f"missing_evidence={self.missing_evidence}")
+        lines.append(f"stale_evidence={self.stale_evidence}")
+        lines.append(f"reusable_evidence={self.reusable_evidence}")
         return lines

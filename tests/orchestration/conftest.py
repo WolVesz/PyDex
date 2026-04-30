@@ -117,6 +117,22 @@ def seed_team_runtime(
                         anti_goals=["Do not invent unsafe worker waves."],
                         success_criteria=["Safe waves are selected or rejected deterministically."],
                         quality_bar="High",
+                        target_users=["PyDex operators"],
+                        primary_workflows=[
+                            "An operator provisions isolated worktree lanes for ready packets."
+                        ],
+                        failure_modes=[
+                            "Unsafe or ambiguous worker waves fall back to serial execution."
+                        ],
+                        validation_expectations=[
+                            "Orchestration tests prove selection, provision, status, and close."
+                        ],
+                        architecture_assumptions=[
+                            "Keep team orchestration state in append-only PyDex ledgers."
+                        ],
+                        autonomy_boundaries=[
+                            "Ask before widening write scopes or changing worktree policy."
+                        ],
                         acceptable_tradeoffs=["Prefer conservative blocking."],
                         unacceptable_tradeoffs=["Do not overlap write scopes."],
                         scope_constraints=["Stay within the managed repo root."],
@@ -126,6 +142,8 @@ def seed_team_runtime(
                         ),
                         accepted_defaults=["Use uv with a local .venv."],
                         open_questions=[],
+                        material_open_questions=[],
+                        readiness_posture="ready",
                         confidence=0.93,
                     )
                 ],

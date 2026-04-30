@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from pydex.evidence import ValidationEvidenceService
 from pydex.models.state import (
     DecisionRecord,
     PlanRevisionRecord,
@@ -24,6 +25,13 @@ from pydex.state.ledger import (
     write_model_ledgers_atomically,
 )
 from pydex.state.service import RuntimeStateService
+from pydex.workflows.plan import active_roadmap as _active_roadmap
+from pydex.workflows.plan.intent import (
+    blocking_questions,
+    high_value_questions,
+    intent_confidence,
+    qa_scope_input,
+)
 from pydex.workflows.plan.models import (
     IntentContract,
     PlanDraftReport,
@@ -35,38 +43,26 @@ from pydex.workflows.plan.models import (
     PlanShowReport,
     WorkPacketSummary,
 )
+from pydex.workflows.plan.profile_defaults import (
+    PROFILE_PHILOSOPHY,
+    PYTHON_ACCEPTED_DEFAULTS,
+    assumed_final_output,
+    default_success_criteria,
+    followup_profile_setup_changed,
+    profile_anti_goals,
+    profile_explicit_out_of_scope,
+    profile_imperatives,
+)
+from pydex.workflows.plan.readiness import (
+    followup_setup_change_requested,
+    qa_readiness_contract,
+)
 
-_PYTHON_ACCEPTED_DEFAULTS = [
-    "Use `uv` with a repo-local `.venv/`.",
-    "Keep tool configuration in `pyproject.toml` and runtime config in `config/*.yaml`.",
-    "Use Pyright, pytest with greater-than-95-percent coverage, Ruff, `pip-audit`, and PyPlexity.",
-    "Prefer Typer for CLIs and FastAPI for APIs.",
-    "Keep raw parameterized SQL in `sql/*.sql` and avoid ORM defaults.",
-]
-_ACTIVE_ROADMAP_COMPATIBILITY_SHARED_TOKEN_MIN = 3
-_ACTIVE_ROADMAP_COMPATIBILITY_JACCARD_MIN = 0.06
-_PROFILE_PHILOSOPHY: dict[PlanningProfile, list[str]] = {
-    "cli": [
-        "Optimize for accurate code first.",
-        "Prefer a small reusable Python CLI over a larger mixed-purpose repo.",
-        "Keep the operator surface explicit and project-scoped.",
-    ],
-    "api": [
-        "Optimize for accurate code first.",
-        "Use FastAPI with explicit async design and typed boundaries.",
-        "Keep operational concerns visible in config, logging, and validation.",
-    ],
-    "data": [
-        "Optimize for accurate code first.",
-        "Prefer explicit SQL and reproducible pipeline steps over hidden ORM behavior.",
-        "Keep metrics, assumptions, and failure states inspectable.",
-    ],
-    "ml": [
-        "Optimize for accurate code first.",
-        "Prefer reproducible training and evaluation over fast but opaque iteration.",
-        "Keep model, data, and evaluation boundaries explicit.",
-    ],
-}
+active_roadmap_compatibility_allows_intent = (
+    _active_roadmap.active_roadmap_compatibility_allows_intent
+)
+active_roadmap_compatibility_metrics = _active_roadmap.active_roadmap_compatibility_metrics
+active_roadmap_rebind_allows_intent = _active_roadmap.active_roadmap_rebind_allows_intent
 
 
 class PlanningService:
@@ -90,15 +86,16 @@ class PlanningService:
             request,
             accept_assumptions=accept_assumptions,
         )
-        if questions and not accept_assumptions:
+        material_questions = blocking_questions(intent, questions)
+        if material_questions:
             return PlanDraftReport(
                 status="needs_clarification",
                 project_root=str(self.runtime.layout.project_root),
                 profile=request.profile,
                 confidence=intent.confidence,
                 wrote_state=False,
-                questions=questions,
-                assumptions=[],
+                questions=material_questions,
+                assumptions=intent.assumptions,
                 intent=intent,
             )
 
@@ -112,6 +109,10 @@ class PlanningService:
             selected_revision=snapshot.plan.plan_revision,
             source_timestamp=snapshot.intent.source_timestamp,
         )
+        if reuses_active_plan and current_intent is not None:
+            intent = intent.model_copy(
+                update={"accepted_defaults": list(current_intent.accepted_defaults)}
+            )
         existing_plan_revision = snapshot.plan.plan_revision
         plan_revision = (
             existing_plan_revision
@@ -156,6 +157,56 @@ class PlanningService:
                             "this active roadmap?"
                         ),
                         requires_user_decision=False,
+                    )
+                ],
+            )
+            return PlanDraftReport(
+                status="review_blocked",
+                project_root=str(self.runtime.layout.project_root),
+                profile=request.profile,
+                confidence=intent.confidence,
+                wrote_state=False,
+                plan_revision=plan_revision,
+                questions=questions,
+                assumptions=intent.assumptions,
+                intent=intent,
+                packets=[WorkPacketSummary.from_packet(packet) for packet in current_packets],
+                review=review,
+            )
+        if (
+            reuses_active_plan
+            and current_intent is not None
+            and not active_roadmap_rebind_allows_intent(current_intent, intent)
+        ):
+            review = PlanReviewReport(
+                status="blocked",
+                plan_revision=plan_revision,
+                score=6.0,
+                confidence=0.9,
+                verdict=(
+                    "Drafting is blocked because the active roadmap intent has unresolved "
+                    "or materially different implementation decisions."
+                ),
+                issues=[
+                    PlanReviewIssue(
+                        issue_id="PLAN-ROADMAP-003",
+                        severity="high",
+                        title="Active roadmap intent cannot be safely rebound",
+                        rationale=(
+                            "Reusing the current packet set is only safe when the accepted "
+                            "intent is already implementation-ready and the new request does "
+                            "not change target users, workflows, evidence, recovery, "
+                            "architecture, or autonomy boundaries."
+                        ),
+                        recommendation=(
+                            "Create a follow-up plan revision or explicitly revise the packet "
+                            "projection instead of rebinding the active roadmap."
+                        ),
+                        socratic_question=(
+                            "Which accepted packet, journey, and evidence mapping proves the "
+                            "new intent without changing the active roadmap?"
+                        ),
+                        requires_user_decision=True,
                     )
                 ],
             )
@@ -224,7 +275,10 @@ class PlanningService:
                 packets=[WorkPacketSummary.from_packet(packet) for packet in current_packets],
                 review=review,
             )
-        review = self.reviewer.review(intent=intent, packets=packets)
+        review_intent = (
+            current_intent if reuses_active_plan and current_intent is not None else intent
+        )
+        review = self.reviewer.review(intent=review_intent, packets=packets)
         review.plan_revision = plan_revision
         if review.status != "ready":
             return PlanDraftReport(
@@ -234,7 +288,7 @@ class PlanningService:
                 confidence=intent.confidence,
                 wrote_state=False,
                 plan_revision=plan_revision,
-                questions=questions,
+                questions=[*questions, *review.clarification_questions],
                 assumptions=intent.assumptions,
                 intent=intent,
                 packets=[WorkPacketSummary.from_packet(packet) for packet in packets],
@@ -266,6 +320,115 @@ class PlanningService:
             profile=request.profile,
             confidence=intent.confidence,
             wrote_state=persist,
+            plan_revision=plan_revision,
+            decision_id=decision_id,
+            next_ready_work_id=next_ready_work_id,
+            questions=questions,
+            assumptions=intent.assumptions,
+            intent=intent,
+            packets=[WorkPacketSummary.from_packet(packet) for packet in packets],
+            review=review,
+        )
+
+    def followup_plan(
+        self,
+        request: PlanningRequest,
+        *,
+        accept_assumptions: bool,
+        persist: bool,
+    ) -> PlanDraftReport:
+        """Create a new follow-up plan revision without forcing initialize when fresh."""
+
+        self.runtime.ensure_layout()
+        intent, questions = self._build_intent_contract(
+            request,
+            accept_assumptions=accept_assumptions,
+        )
+        material_questions = blocking_questions(intent, questions)
+        if material_questions:
+            return PlanDraftReport(
+                status="needs_clarification",
+                project_root=str(self.runtime.layout.project_root),
+                profile=request.profile,
+                confidence=intent.confidence,
+                wrote_state=False,
+                questions=material_questions,
+                assumptions=intent.assumptions,
+                intent=intent,
+            )
+
+        snapshot = self.runtime.derive_current_views()
+        plan_revision = _plan_revision()
+        packets = self._generate_packets(
+            intent=intent,
+            profile=request.profile,
+            plan_revision=plan_revision,
+        )
+        setup_reusable = _setup_evidence_reusable(
+            self.runtime.layout.project_root,
+            packets[0] if packets else None,
+        )
+        setup_change_requested = (
+            followup_setup_change_requested(request)
+            or followup_profile_setup_changed(snapshot.intent, request.profile)
+        )
+        if setup_reusable and not setup_change_requested and len(packets) >= 2:
+            packets = [
+                packets[1].model_copy(
+                    update={
+                        "dependencies": [],
+                        "why_now": (
+                            "Follow-up planning starts at development because setup evidence "
+                            "is reusable and no setup/toolchain/config change was requested."
+                        ),
+                    }
+                ),
+                *packets[2:],
+            ]
+        review = self.reviewer.review(intent=intent, packets=packets)
+        review.plan_revision = plan_revision
+        if review.status != "ready":
+            return PlanDraftReport(
+                status="review_blocked",
+                project_root=str(self.runtime.layout.project_root),
+                profile=request.profile,
+                confidence=intent.confidence,
+                wrote_state=False,
+                setup_required=setup_change_requested or not setup_reusable,
+                reused_setup_evidence=setup_reusable,
+                plan_revision=plan_revision,
+                questions=[*questions, *review.clarification_questions],
+                assumptions=intent.assumptions,
+                intent=intent,
+                packets=[WorkPacketSummary.from_packet(packet) for packet in packets],
+                review=review,
+            )
+
+        decision_id = (
+            f"dec-intent-contract-{plan_revision}-{_utc_now().strftime('%Y%m%dT%H%M%SZ').lower()}"
+            if persist
+            else None
+        )
+        next_ready_work_id = packets[0].work_id if packets else None
+        if persist:
+            snapshot = self._persist_plan(
+                plan_revision=plan_revision,
+                decision_id=decision_id or f"dec-intent-contract-{plan_revision}",
+                intent=intent,
+                packets=packets,
+                append_packet_projection=True,
+                next_ready_work_id=next_ready_work_id,
+            )
+            next_ready_work_id = snapshot.work.next_ready_work_id
+
+        return PlanDraftReport(
+            status="drafted",
+            project_root=str(self.runtime.layout.project_root),
+            profile=request.profile,
+            confidence=intent.confidence,
+            wrote_state=persist,
+            setup_required=setup_change_requested or not setup_reusable,
+            reused_setup_evidence=setup_reusable,
             plan_revision=plan_revision,
             decision_id=decision_id,
             next_ready_work_id=next_ready_work_id,
@@ -312,6 +475,15 @@ class PlanningService:
             target_outcome=snapshot.intent.target_outcome,
             desired_final_output=snapshot.intent.desired_final_output,
             purpose=snapshot.intent.purpose,
+            target_users=snapshot.intent.target_users,
+            primary_workflows=snapshot.intent.primary_workflows,
+            failure_modes=snapshot.intent.failure_modes,
+            validation_expectations=snapshot.intent.validation_expectations,
+            architecture_assumptions=snapshot.intent.architecture_assumptions,
+            autonomy_boundaries=snapshot.intent.autonomy_boundaries,
+            qa_scope_input=snapshot.intent.qa_scope_input,
+            material_open_questions=snapshot.intent.material_open_questions,
+            readiness_posture=cast(Any, snapshot.intent.readiness_posture),
             accepted_defaults=snapshot.intent.accepted_defaults,
             open_questions=snapshot.intent.open_questions,
             assumptions=snapshot.intent.assumptions,
@@ -334,17 +506,29 @@ class PlanningService:
         *,
         accept_assumptions: bool,
     ) -> tuple[IntentContract, list[PlanQuestion]]:
-        questions = _high_value_questions(request)
+        questions = high_value_questions(request)
         assumptions: list[str] = []
         target_outcome = request.target_outcome or request.request.strip()
         desired_final_output = request.desired_final_output
         purpose = request.purpose
         success_criteria = list(request.success_criteria)
         user_goal = request.user_goal or target_outcome
+        target_users = list(request.target_users)
+        primary_workflows = list(request.primary_workflows)
+        failure_modes = list(request.failure_modes)
+        validation_expectations = list(request.validation_expectations)
+        architecture_assumptions = list(request.architecture_assumptions)
+        autonomy_boundaries = list(request.autonomy_boundaries)
+        material_questions = [question for question in questions if question.blocks_execution]
+        readiness_posture = (
+            "prototype_only"
+            if request.prototype
+            else ("needs_clarification" if material_questions else "ready")
+        )
 
-        if accept_assumptions:
+        if accept_assumptions and (not material_questions or request.prototype):
             if desired_final_output is None:
-                desired_final_output = _assumed_final_output(request.profile)
+                desired_final_output = assumed_final_output(request.profile)
                 assumptions.append(
                     "Assumed the desired final output from the selected profile because no "
                     "explicit artifact shape was supplied."
@@ -359,16 +543,27 @@ class PlanningService:
                     "reason was supplied."
                 )
             if not success_criteria:
-                success_criteria = _default_success_criteria(request.profile)
+                success_criteria = default_success_criteria(request.profile)
                 assumptions.append(
                     "Assumed the default success criteria for the selected Python profile."
                 )
+        elif accept_assumptions and material_questions:
+            assumptions.append(
+                "Did not apply assumed answers for material ambiguity; user clarification is "
+                "required before production-grade work can start."
+            )
+        if request.prototype and material_questions:
+            assumptions.append(
+                "Prototype-only planning may proceed with unresolved material questions, but "
+                "the result cannot be labeled QA-ready, release-ready, customer-ready, or "
+                "production-ready until those questions are resolved."
+            )
 
         quality_bar = (
             request.quality_bar or "Accurate, maintainable Python code with a strong local harness."
         )
-        imperatives = request.imperatives or _profile_imperatives(request.profile)
-        anti_goals = request.anti_goals or _profile_anti_goals(request.profile)
+        imperatives = request.imperatives or profile_imperatives(request.profile)
+        anti_goals = request.anti_goals or profile_anti_goals(request.profile)
         acceptable_tradeoffs = request.acceptable_tradeoffs or [
             "Prefer explicit, testable Python code over overly clever abstractions."
         ]
@@ -379,27 +574,38 @@ class PlanningService:
         scope_constraints = request.scope_constraints or [
             "Keep the implementation Python-first and project-scoped.",
         ]
-        explicit_out_of_scope = request.explicit_out_of_scope or _profile_explicit_out_of_scope(
+        explicit_out_of_scope = request.explicit_out_of_scope or profile_explicit_out_of_scope(
             request.profile
         )
-        solution_philosophy = _PROFILE_PHILOSOPHY[request.profile]
+        solution_philosophy = PROFILE_PHILOSOPHY[request.profile]
         open_questions = list(request.open_questions)
-        if questions and accept_assumptions:
+        material_open_questions = [question.question for question in material_questions]
+        if questions and (accept_assumptions or request.prototype):
             open_questions.extend(question.question for question in questions)
 
-        confidence = _intent_confidence(
+        confidence = intent_confidence(
             target_outcome=target_outcome,
             desired_final_output=desired_final_output,
             purpose=purpose,
             success_criteria=success_criteria,
+            target_users=target_users,
+            primary_workflows=primary_workflows,
+            failure_modes=failure_modes,
+            validation_expectations=validation_expectations,
+            architecture_assumptions=architecture_assumptions,
+            autonomy_boundaries=autonomy_boundaries,
             questions=questions,
-            accept_assumptions=accept_assumptions,
+            readiness_posture=cast(Any, readiness_posture),
         )
-        qa_scope_input = _qa_scope_input(
+        qa_scope_value = qa_scope_input(
             problem_statement=request.problem_statement or request.request.strip(),
             desired_final_output=desired_final_output or "",
             imperatives=imperatives,
             success_criteria=success_criteria,
+            target_users=target_users,
+            primary_workflows=primary_workflows,
+            failure_modes=failure_modes,
+            validation_expectations=validation_expectations,
             explicit_out_of_scope=explicit_out_of_scope,
         )
         return (
@@ -415,13 +621,21 @@ class PlanningService:
                 anti_goals=anti_goals,
                 success_criteria=success_criteria,
                 quality_bar=quality_bar,
+                target_users=target_users,
+                primary_workflows=primary_workflows,
+                failure_modes=failure_modes,
+                validation_expectations=validation_expectations,
+                architecture_assumptions=architecture_assumptions,
+                autonomy_boundaries=autonomy_boundaries,
                 acceptable_tradeoffs=acceptable_tradeoffs,
                 unacceptable_tradeoffs=unacceptable_tradeoffs,
                 scope_constraints=scope_constraints,
                 explicit_out_of_scope=explicit_out_of_scope,
-                qa_scope_input=qa_scope_input,
-                accepted_defaults=_PYTHON_ACCEPTED_DEFAULTS,
+                qa_scope_input=qa_scope_value,
+                accepted_defaults=PYTHON_ACCEPTED_DEFAULTS,
                 open_questions=open_questions,
+                material_open_questions=material_open_questions,
+                readiness_posture=cast(Any, readiness_posture),
                 assumptions=assumptions,
                 confidence=confidence,
             ),
@@ -563,6 +777,10 @@ class PlanningService:
                 "Repo-wide validation is green.",
                 "README or examples reflect the delivered behavior.",
             ],
+            readiness_contract=qa_readiness_contract(
+                profile=profile,
+                baseline_validation=baseline_validation,
+            ),
         )
         return [initialize_packet, build_packet, harden_packet]
 
@@ -609,6 +827,12 @@ class PlanningService:
                 anti_goals=intent.anti_goals,
                 success_criteria=intent.success_criteria,
                 quality_bar=intent.quality_bar,
+                target_users=intent.target_users,
+                primary_workflows=intent.primary_workflows,
+                failure_modes=intent.failure_modes,
+                validation_expectations=intent.validation_expectations,
+                architecture_assumptions=intent.architecture_assumptions,
+                autonomy_boundaries=intent.autonomy_boundaries,
                 acceptable_tradeoffs=intent.acceptable_tradeoffs,
                 unacceptable_tradeoffs=intent.unacceptable_tradeoffs,
                 scope_constraints=intent.scope_constraints,
@@ -616,6 +840,8 @@ class PlanningService:
                 qa_scope_input=intent.qa_scope_input,
                 accepted_defaults=intent.accepted_defaults,
                 open_questions=intent.open_questions,
+                material_open_questions=intent.material_open_questions,
+                readiness_posture=intent.readiness_posture,
                 assumptions=intent.assumptions,
                 confidence=intent.confidence,
                 problem_statement=intent.problem_statement,
@@ -645,8 +871,8 @@ class PlanningService:
                         work_id=next_packet.work_id,
                         status="queued",
                         summary=(
-                            "Planning accepted; initialization is the next dependency-ready "
-                            "step."
+                            "Planning accepted; the next dependency-ready step is "
+                            f"{next_packet.handoff_target}."
                         ),
                         plan_revision=plan_revision,
                         actor="pydex",
@@ -800,6 +1026,8 @@ class PlanningService:
             packet_updates["forbidden_write_paths"] = update.forbidden_write_paths
         if update.validation_commands:
             packet_updates["validation_commands"] = update.validation_commands
+        if update.readiness_contract is not None:
+            packet_updates["readiness_contract"] = update.readiness_contract
         if not packet_updates:
             return packet
         return packet.model_copy(update=packet_updates)
@@ -865,6 +1093,12 @@ class PlanningService:
             )
         if latest is None:
             latest = accepted[-1]
+        readiness_posture = _safe_readiness_posture(latest.readiness_posture)
+        if (
+            readiness_posture == "ready"
+            and "material_open_questions" not in latest.model_fields_set
+        ):
+            readiness_posture = "needs_clarification"
         return IntentContract(
             intent_id=latest.intent_id or "intent-current",
             problem_statement=latest.problem_statement or latest.summary or "",
@@ -877,6 +1111,12 @@ class PlanningService:
             anti_goals=latest.anti_goals,
             success_criteria=latest.success_criteria,
             quality_bar=latest.quality_bar or "",
+            target_users=latest.target_users,
+            primary_workflows=latest.primary_workflows,
+            failure_modes=latest.failure_modes,
+            validation_expectations=latest.validation_expectations,
+            architecture_assumptions=latest.architecture_assumptions,
+            autonomy_boundaries=latest.autonomy_boundaries,
             acceptable_tradeoffs=latest.acceptable_tradeoffs,
             unacceptable_tradeoffs=latest.unacceptable_tradeoffs,
             scope_constraints=latest.scope_constraints,
@@ -884,6 +1124,8 @@ class PlanningService:
             qa_scope_input=latest.qa_scope_input or "",
             accepted_defaults=latest.accepted_defaults,
             open_questions=latest.open_questions,
+            material_open_questions=latest.material_open_questions,
+            readiness_posture=cast(Any, readiness_posture),
             assumptions=latest.assumptions,
             confidence=latest.confidence or 0.0,
         )
@@ -902,6 +1144,14 @@ def _intent_matches_anchor(
     if source_timestamp is not None and decision.timestamp > source_timestamp:
         return False
     return True
+
+
+def _safe_readiness_posture(value: str | None) -> str:
+    """Normalize persisted intent posture with fail-closed compatibility."""
+
+    if value in {"ready", "needs_clarification", "prototype_only"}:
+        return value
+    return "needs_clarification"
 
 
 def _implementation_packet(
@@ -1130,235 +1380,6 @@ def _implementation_packet(
     )
 
 
-def _high_value_questions(request: PlanningRequest) -> list[PlanQuestion]:
-    questions: list[PlanQuestion] = []
-    if request.desired_final_output is None:
-        questions.append(
-            PlanQuestion(
-                field_name="desired_final_output",
-                priority=1,
-                question=(
-                    "What exact final artifact should this produce: a packaged CLI, API service, "
-                    "data pipeline, ML workflow, or another concrete deliverable?"
-                ),
-                reason="The plan cannot be judged later without a clear output shape.",
-            )
-        )
-    if request.purpose is None:
-        questions.append(
-            PlanQuestion(
-                field_name="purpose",
-                priority=2,
-                question="Why does this work matter operationally or for the user?",
-                reason="Delivery order and tradeoffs depend on the underlying reason for the work.",
-            )
-        )
-    if not request.success_criteria:
-        questions.append(
-            PlanQuestion(
-                field_name="success_criteria",
-                priority=3,
-                question="What concrete result will prove the work is done and acceptable?",
-                reason="A plan needs explicit success criteria before it can lock durable packets.",
-            )
-        )
-    return questions[:3]
-
-
-def _assumed_final_output(profile: PlanningProfile) -> str:
-    if profile == "cli":
-        return "A packaged Python CLI with tests, docs, and a passing local harness."
-    if profile == "api":
-        return "A FastAPI service with typed boundaries, tests, and a passing local harness."
-    if profile == "data":
-        return "A Python data workflow with explicit SQL, tests, and a passing local harness."
-    return "A Python ML workflow with reproducible validation, tests, and a passing local harness."
-
-
-def _default_success_criteria(profile: PlanningProfile) -> list[str]:
-    common = [
-        "The requested Python behavior exists and matches the accepted output shape.",
-        "The local harness passes: tests, pyright, ruff, pip-audit, and PyPlexity.",
-        "README or relevant examples reflect the delivered behavior.",
-    ]
-    if profile == "api":
-        common.insert(1, "The FastAPI and async design choices remain explicit and typed.")
-    if profile == "data":
-        common.insert(1, "The SQL and data-path behavior remain explicit and reproducible.")
-    if profile == "ml":
-        common.insert(1, "The evaluation or inference path is explicit and reproducible.")
-    return common
-
-
-def _profile_imperatives(profile: PlanningProfile) -> list[str]:
-    imperatives = [
-        "Keep the implementation Python-first.",
-        "Preserve a strong local validation harness.",
-        "Prefer explicit, maintainable behavior over implicit magic.",
-    ]
-    if profile == "cli":
-        imperatives.append(
-            "Use Typer for the CLI surface unless a stronger reason is recorded later."
-        )
-    if profile == "api":
-        imperatives.append(
-            "Use FastAPI with explicit async design and typed boundaries."
-        )
-    if profile == "data":
-        imperatives.append(
-            "Keep raw parameterized SQL in `sql/*.sql` and avoid ORM defaults."
-        )
-    if profile == "ml":
-        imperatives.append(
-            "Prefer PyTorch and PyTorch Lightning for neural-net surfaces."
-        )
-    return imperatives
-
-
-def _profile_anti_goals(profile: PlanningProfile) -> list[str]:
-    anti_goals = [
-        "Do not widen scope into unrelated product features.",
-        "Do not sacrifice correctness for speed.",
-    ]
-    if profile == "cli":
-        anti_goals.append("Do not replace the CLI surface with a web UI.")
-    if profile == "api":
-        anti_goals.append("Do not hide API behavior behind untyped or sync-only shortcuts.")
-    if profile == "data":
-        anti_goals.append("Do not introduce ORM-heavy abstractions for core query behavior.")
-    if profile == "ml":
-        anti_goals.append("Do not leave the evaluation boundary implicit.")
-    return anti_goals
-
-
-def _profile_explicit_out_of_scope(profile: PlanningProfile) -> list[str]:
-    if profile == "cli":
-        return ["FastAPI service surfaces", "Non-Python runtime dependencies"]
-    if profile == "api":
-        return ["Desktop GUI surfaces", "Non-Python runtime dependencies"]
-    if profile == "data":
-        return ["ORM-heavy application architecture", "Non-Python runtime dependencies"]
-    return ["Non-Python runtime dependencies", "Unplanned deployment infrastructure"]
-
-
-def _intent_confidence(
-    *,
-    target_outcome: str,
-    desired_final_output: str | None,
-    purpose: str | None,
-    success_criteria: list[str],
-    questions: list[PlanQuestion],
-    accept_assumptions: bool,
-) -> float:
-    score = 0.35
-    if target_outcome:
-        score += 0.2
-    if desired_final_output:
-        score += 0.15
-    if purpose:
-        score += 0.15
-    if success_criteria:
-        score += 0.15
-    if questions:
-        score -= 0.1 * len(questions)
-    if accept_assumptions and questions:
-        score += 0.15
-    return max(0.2, min(0.98, round(score, 2)))
-
-
-def _qa_scope_input(
-    *,
-    problem_statement: str,
-    desired_final_output: str,
-    imperatives: list[str],
-    success_criteria: list[str],
-    explicit_out_of_scope: list[str],
-) -> str:
-    preserved = "; ".join(imperatives)
-    success = "; ".join(success_criteria)
-    out_of_scope = "; ".join(explicit_out_of_scope)
-    return (
-        f"Solve: {problem_statement} Deliver: {desired_final_output} Preserve: {preserved} "
-        f"Success: {success} Out of scope: {out_of_scope}"
-    )
-
-
-def active_roadmap_compatibility_allows_intent(
-    new_intent: IntentContract,
-    current_packets: list[WorkPacketRecord],
-) -> bool:
-    """Return whether the new intent can safely rebind the active packet-authoritative roadmap."""
-
-    shared_token_count, jaccard_similarity = active_roadmap_compatibility_metrics(
-        new_intent,
-        current_packets,
-    )
-    return (
-        shared_token_count >= _ACTIVE_ROADMAP_COMPATIBILITY_SHARED_TOKEN_MIN
-        and jaccard_similarity >= _ACTIVE_ROADMAP_COMPATIBILITY_JACCARD_MIN
-    )
-
-
-def active_roadmap_compatibility_metrics(
-    new_intent: IntentContract,
-    current_packets: list[WorkPacketRecord],
-) -> tuple[int, float]:
-    """Measure packet-authoritative roadmap compatibility for a new intent."""
-
-    packet_tokens = _meaningful_tokens(
-        *[packet.title for packet in current_packets],
-        *[packet.objective for packet in current_packets],
-        *[packet.why_now or "" for packet in current_packets],
-        *[
-            deliverable
-            for packet in current_packets
-            for deliverable in packet.deliverables
-        ],
-        *[
-            criterion
-            for packet in current_packets
-            for criterion in packet.acceptance_criteria
-        ],
-    )
-    new_tokens = _meaningful_tokens(
-        new_intent.target_outcome,
-        new_intent.desired_final_output,
-        new_intent.purpose,
-    )
-    if not packet_tokens or not new_tokens:
-        return 0, 0.0
-    packet_overlap = packet_tokens & new_tokens
-    packet_jaccard = len(packet_overlap) / len(packet_tokens | new_tokens)
-    return len(packet_overlap), packet_jaccard
-
-
-def _meaningful_tokens(*values: str) -> set[str]:
-    tokens: set[str] = set()
-    stopwords = {
-        "a",
-        "an",
-        "and",
-        "as",
-        "be",
-        "for",
-        "in",
-        "into",
-        "is",
-        "of",
-        "or",
-        "the",
-        "to",
-        "with",
-    }
-    for value in values:
-        for raw_token in value.lower().replace("-", " ").replace("/", " ").split():
-            token = "".join(character for character in raw_token if character.isalnum())
-            if len(token) < 3 or token in stopwords:
-                continue
-            tokens.add(token)
-    return tokens
-
-
 def _packet_update_priority(record_revision: str | None, selected_revision: str | None) -> int:
     if selected_revision is None:
         return 1
@@ -1389,6 +1410,18 @@ def _project_name(project_root: Path) -> str:
     except OSError, ValueError:
         return "app"
     return "app"
+
+
+def _setup_evidence_reusable(
+    project_root: Path,
+    initialize_packet: WorkPacketRecord | None,
+) -> bool:
+    """Return whether existing validation evidence can stand in for setup."""
+
+    if initialize_packet is None:
+        return False
+    posture = ValidationEvidenceService(project_root).posture_for_packets([initialize_packet])
+    return posture.evidence_ready and posture.reusable_evidence > 0
 
 
 def _utc_now() -> datetime:

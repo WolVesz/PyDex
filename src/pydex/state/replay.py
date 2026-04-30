@@ -139,6 +139,18 @@ def _derive_current_intent(
         target_outcome=latest_intent.target_outcome,
         desired_final_output=latest_intent.desired_final_output,
         purpose=latest_intent.purpose,
+        target_users=latest_intent.target_users,
+        primary_workflows=latest_intent.primary_workflows,
+        failure_modes=latest_intent.failure_modes,
+        validation_expectations=latest_intent.validation_expectations,
+        architecture_assumptions=latest_intent.architecture_assumptions,
+        autonomy_boundaries=latest_intent.autonomy_boundaries,
+        qa_scope_input=latest_intent.qa_scope_input,
+        material_open_questions=latest_intent.material_open_questions,
+        material_open_questions_recorded=(
+            "material_open_questions" in latest_intent.model_fields_set
+        ),
+        readiness_posture=latest_intent.readiness_posture,
         accepted_defaults=accepted_defaults,
         open_questions=latest_intent.open_questions,
         assumptions=latest_intent.assumptions,
@@ -515,6 +527,11 @@ def _merge_packet_updates(
                     update.validation_commands
                     if update.validation_commands
                     else merged.validation_commands
+                ),
+                "readiness_contract": (
+                    update.readiness_contract
+                    if update.readiness_contract is not None
+                    else merged.readiness_contract
                 ),
             }
         )

@@ -55,11 +55,11 @@ That means the proof intentionally checks:
 - current-state replay and blocked-state reporting survive the transition from bootstrap runner to
   consumer-local operator
 
-## Public Evidence Bundle
+## Local Evidence Bundle
 
 The proof bundle must produce:
 
-- sanitized public summaries under `docs/proofs/*.json`
+- sanitized local summaries under `.pydex/proofs/summaries/*.json`
 - command names and return codes for each operator step
 - setup/toolchain status
 - workflow status and validation command results
@@ -67,7 +67,8 @@ The proof bundle must produce:
 - factual proof notes for the packaged operator path
 
 Raw stdout/stderr, usernames, temp paths, interpreter paths, wheelhouse paths, and absolute local
-paths are kept out of `docs/proofs/`. Optional raw transcripts belong under `.pydex/proofs/raw/`.
+paths are kept out of sanitized summaries. Optional raw transcripts belong under
+`.pydex/proofs/raw/`.
 
 ## Current Replacement Standard
 
